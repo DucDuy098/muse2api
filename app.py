@@ -472,7 +472,7 @@ class VideoRequest(BaseModel):
     continuity_notes: str = Field(default="", max_length=10000)
     prompt_language: str = Field(default="auto", pattern=r"^(auto|vi|en)$")
     model: str = "muse-video"
-    duration: int | None = Field(default=10, ge=1, le=10)
+    duration: int | None = Field(default=10, ge=1, le=60)
     size: str | None = None
     aspect_ratio: str | None = None
     resolution: str | None = None

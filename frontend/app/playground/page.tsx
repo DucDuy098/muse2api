@@ -118,7 +118,7 @@ export default function PlaygroundPage() {
                   <Select value={String(duration)} onValueChange={(v) => v && setDuration(Number(v))}>
                     <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
                     <SelectContent>
-                      {[5, 10].map((d) => <SelectItem key={d} value={String(d)}>{d}</SelectItem>)}
+                      {[5, 10, 15, 20, 30, 60].map((d) => <SelectItem key={d} value={String(d)}>{d}</SelectItem>)}
                     </SelectContent>
                   </Select>
                 </div>

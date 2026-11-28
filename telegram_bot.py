@@ -300,8 +300,8 @@ class TelegramRuntime:
                 self.say(chat, 'Tỷ lệ: ' + arg)
                 return
             if command == '/duration':
-                if not arg.isdigit() or not 1 <= int(arg) <= 10:
-                    raise ValueError('Dùng /duration 10 (cho phép 1–10 giây)')
+                if not arg.isdigit() or not 1 <= int(arg) <= 60:
+                    raise ValueError('Dùng /duration 10 (cho phép 1–60 giây)')
                 draft['duration'] = int(arg)
                 self.say(chat, 'Thời lượng: ' + arg + ' giây')
                 return

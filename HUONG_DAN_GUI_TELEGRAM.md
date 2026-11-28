@@ -52,7 +52,7 @@ Khi sửa file trực tiếp, khởi động lại dịch vụ. Khi lưu qua gia
 | `/role 1 character` | Đặt vai trò theo số ảnh; giá trị `reference`, `character`, `scene`, `background`, `first_frame` |
 | `/remove 1`, `/clearphotos` | Bỏ một ảnh hoặc toàn bộ ảnh mẫu |
 | `/ratio 9:16` | Chọn `16:9`, `9:16`, `1:1` |
-| `/duration 10` | Video 1–10 giây, mặc định 10 |
+| `/duration 10` | Video 1–60 giây, mặc định 10 |
 | `/generate` hoặc Tạo / Gửi | Gửi prompt và toàn bộ ảnh đã nhận để tạo media |
 | `/status` | Xem trạng thái yêu cầu gần nhất |
 | `/last` | Gửi lại tệp đã tạo, không tạo lại |

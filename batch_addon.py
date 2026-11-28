@@ -128,7 +128,7 @@ def install(g):
         if d.get('kind') not in ('image','video'): raise HTTPException(400,'Loại không hợp lệ')
         try: concurrency=int(d.get('concurrency',1)); duration=int(d.get('duration',10))
         except (ValueError,TypeError): raise HTTPException(400,'Thông số không hợp lệ')
-        if not 1<=concurrency<=2 or not 1<=duration<=10: raise HTTPException(400,'Song song 1–2; thời lượng 1–10 giây')
+        if not 1<=concurrency<=2 or not 1<=duration<=60: raise HTTPException(400,'Song song 1–2; thời lượng 1–60 giây')
         mode=d.get('generation_mode','independent');lang=d.get('prompt_language','auto');notes=d.get('continuity_notes','')
         if mode not in ('independent','coherent') or lang not in ('auto','vi','en') or not isinstance(notes,str) or len(notes)>10000: raise HTTPException(400,'Chế độ/ngôn ngữ/quy ước chuỗi không hợp lệ')
         if mode=='coherent' and concurrency!=1: raise HTTPException(400,'Chuỗi đồng bộ phải chạy lần lượt, song song = 1')
