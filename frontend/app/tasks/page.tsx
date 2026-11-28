@@ -1,7 +1,9 @@
 "use client";
 
 import { useEffect, useState, useCallback } from "react";
+import Link from "next/link";
 import { toast } from "sonner";
+import { TriangleAlertIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
@@ -127,9 +129,17 @@ export default function TasksPage() {
                             <div>Tạo lúc: {fmtTime(t.created_at)}</div>
                           </div>
                           {t.status === "failed" && t.error && (
-                            <div>
-                              <div className="text-xs text-muted-foreground mb-1">Lỗi</div>
+                            <div className="rounded border border-destructive/40 bg-destructive/10 p-3 space-y-2">
+                              <div className="flex items-center gap-1.5 text-xs font-medium text-destructive">
+                                <TriangleAlertIcon className="size-3.5" />
+                                Lỗi
+                              </div>
                               <p className="text-destructive whitespace-pre-wrap">{t.error}</p>
+                              {/session|cookie|401/i.test(t.error) && (
+                                <Link href="/accounts" className="inline-block text-xs underline underline-offset-2 text-destructive">
+                                  Mở trang Tài khoản để nhập lại cookie →
+                                </Link>
+                              )}
                             </div>
                           )}
                           {t.status === "completed" && (() => {
