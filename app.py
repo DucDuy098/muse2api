@@ -1684,7 +1684,7 @@ async def patch_account(aid: str, req: AccountPatch, request: Request, user=Depe
 
 
 @app.delete("/admin/accounts/{aid}")
-async def del_account(aid: str, request: Request, user=Depends(webauth.require_role("admin"))):
+async def del_account(aid: str, request: Request, user=Depends(webauth.require_role("member"))):
     ok = store.delete_account(aid)
     if not ok:
         raise HTTPException(404, "Tài khoản không tồn tại")

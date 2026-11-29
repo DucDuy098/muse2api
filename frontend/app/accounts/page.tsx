@@ -4,6 +4,9 @@ import { useEffect, useState, useCallback } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
   Table,
   TableBody,
@@ -22,6 +25,9 @@ export default function AccountsPage() {
   const [stats, setStats] = useState<AccountStats | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
+  const [editing, setEditing] = useState<Account | null>(null);
+  const [editLabel, setEditLabel] = useState("");
+  const [editCookie, setEditCookie] = useState("");
 
   const load = useCallback(async () => {
     try {
@@ -52,8 +58,26 @@ export default function AccountsPage() {
     }
   }
 
+  function openEdit(a: Account) {
+    setEditing(a);
+    setEditLabel(a.label);
+    setEditCookie("");
+  }
+
+  async function saveEdit() {
+    if (!editing) return;
+    const a = editing;
+    await run(a.id, async () => {
+      if (editLabel.trim() && editLabel.trim() !== a.label)
+        await api.patch(`/admin/accounts/${a.id}`, { label: editLabel.trim() });
+      if (editCookie.trim())
+        await api.post(`/admin/accounts/${a.id}/cookies`, { cookie_header: editCookie.trim() });
+    }, "Lưu");
+    setEditing(null);
+  }
+
   const canWrite = hasRole(me, "member");
-  const canDelete = hasRole(me, "admin");
+  const canDelete = canWrite;
 
   return (
     <div className="space-y-4">
@@ -126,6 +150,9 @@ export default function AccountsPage() {
                   <TableCell className="text-sm text-muted-foreground max-w-50 truncate" title={a.note}>{a.note || "—"}</TableCell>
                   {canWrite && (
                     <TableCell className="text-right space-x-1 whitespace-nowrap">
+                      <Button size="sm" variant="outline" disabled={busy === a.id} onClick={() => openEdit(a)}>
+                        Sửa
+                      </Button>
                       <Button size="sm" variant="outline" disabled={busy === a.id}
                         onClick={() => run(a.id, () => api.post(`/admin/accounts/${a.id}/test`), "Kiểm tra")}>
                         Kiểm tra
@@ -158,6 +185,29 @@ export default function AccountsPage() {
           </TableBody>
         </Table>
       </div>
+
+      <Dialog open={!!editing} onOpenChange={(open) => !open && setEditing(null)}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Sửa tài khoản</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3">
+            <div className="space-y-1">
+              <div className="text-sm">Tên</div>
+              <Input value={editLabel} onChange={(e) => setEditLabel(e.target.value)} />
+            </div>
+            <div className="space-y-1">
+              <div className="text-sm">Cookie mới (để trống nếu không đổi)</div>
+              <Textarea rows={5} value={editCookie} onChange={(e) => setEditCookie(e.target.value)}
+                placeholder="name=value; name2=value2 hoặc JSON xuất từ extension" />
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button variant="outline" onClick={() => setEditing(null)}>Huỷ</Button>
+              <Button disabled={busy === editing?.id} onClick={saveEdit}>Lưu</Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
