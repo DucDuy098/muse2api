@@ -2190,6 +2190,19 @@ async def _keepalive_loop():
         await asyncio.sleep(900)
 
 
+async def _media_retention_loop():
+    """Delete library videos older than CFG.media_retention_days, checked every 6 hours."""
+    from account_media import purge_old_videos
+    while True:
+        try:
+            removed = await asyncio.to_thread(purge_old_videos, CFG.media_dir, CFG.media_retention_days)
+            if removed:
+                log.info("Media retention: removed %d videos older than %d days", len(removed), CFG.media_retention_days)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Media retention failed: %s", e)
+        await asyncio.sleep(6 * 3600)
+
+
 @app.post("/admin/accounts/keepalive")
 async def trigger_keepalive_all(force: bool = True, _=Depends(webauth.require_role("member"))):
     """管理员手动触发一次全账号保活续期。"""
@@ -2560,6 +2573,7 @@ async def _startup():
         log.info("🔑 未检测到 MUSE2API_SESSION_SECRET，已自动生成")
     await db.init()
     asyncio.create_task(_keepalive_loop())
+    asyncio.create_task(_media_retention_loop())
 
 
 @app.on_event("shutdown")

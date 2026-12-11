@@ -30,3 +30,18 @@ def index_result(root, result, account):
 def remove_indexes(root,name):
     for folder in (Path(root)/'accounts').glob('*'):
         if folder.is_dir(): (folder/name).unlink(missing_ok=True)
+
+VIDEO_EXTS = ('.mp4', '.webm', '.mov')
+
+def purge_old_videos(root, days, now=None):
+    """Delete videos in the media root older than `days`, plus their account-folder copies."""
+    if days <= 0: return []
+    cutoff = (now if now is not None else __import__('time').time()) - days * 86400
+    removed = []
+    for p in Path(root).iterdir():
+        try:
+            if p.is_file() and p.suffix.lower() in VIDEO_EXTS and p.stat().st_mtime < cutoff:
+                remove_indexes(root, p.name); p.unlink(); removed.append(p.name)
+        except OSError:
+            pass  # ponytail: skip locked/vanished files, next sweep retries
+    return removed
