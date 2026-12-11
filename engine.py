@@ -595,7 +595,10 @@ class MuseEngine:
         "  if(el.closest('form, [class*=chat-user-bubble], [class*=\"group/msg\"]')) return;"
         "  var v = el.querySelector('video') || (el.tagName === 'VIDEO' ? el : null);"
         "  var img = el.querySelector('img') || (el.tagName === 'IMG' ? el : null);"
-        "  var isVid = (tid || '').includes('video') || !!v;"
+        "  var btn = el.closest('button,[role=button]') || el.querySelector('button,[role=button]');"
+        "  var lbl = (btn && btn.getAttribute('aria-label')) || el.getAttribute('aria-label') || '';"
+        "  var dur = /(^|\\n)\\s*\\d{1,2}:\\d{2}\\s*($|\\n)/.test(el.innerText || '');"
+        "  var isVid = (tid || '').includes('video') || !!v || /video/i.test(lbl) || dur;"
         "  var primary = isVid ? (v || img) : (img || v);"
         "  var src = primary ? (primary.currentSrc || primary.src || '') : '';"
         "  if(src && !seen.has(src)){"
@@ -603,6 +606,7 @@ class MuseEngine:
         "    list.push({"
         "      tid: tid || el.getAttribute('data-testid') || (isVid ? 'video' : 'image'),"
         "      hasVideo: !!v,"
+        "      vidHint: isVid && !v,"
         "      hasImg: !!img,"
         "      src: src,"
         "      vSrc: v ? (v.currentSrc || v.src || '') : '',"
@@ -627,6 +631,39 @@ class MuseEngine:
             return json.loads(raw) if raw else []
         except Exception:  # noqa: BLE001
             return []
+
+    # Muse renders finished videos as a poster <img> + duration badge; the <video>
+    # only mounts after the card is opened. Click the poster, read the player src, close.
+    _REVEAL_VIDEO_JS = r"""
+    (async function(poster, skip){
+      var bad = function(s){ return !s || s.indexOf('/videos/avatars/') >= 0 || skip.indexOf(s) >= 0; };
+      var pick = function(){
+        var vs = [].slice.call(document.querySelectorAll('video'));
+        for (var i = vs.length - 1; i >= 0; i--) {
+          var s = vs[i].currentSrc || vs[i].src || ((vs[i].querySelector('source') || {}).src) || '';
+          if (!bad(s)) return s;
+        }
+        return '';
+      };
+      var img = [].slice.call(document.querySelectorAll('img')).filter(function(i){
+        return (i.currentSrc || i.src) === poster; }).pop();
+      if (!img) return '';
+      var target = img.closest('button,[role=button],a,[data-testid^="hatch-chat-attachment-presentation-"]') || img;
+      target.dispatchEvent(new MouseEvent('mouseover', {bubbles: true}));
+      var s = pick();
+      if (!s) { target.click(); }
+      for (var n = 0; n < 25 && !s; n++) { await new Promise(function(r){ setTimeout(r, 200); }); s = pick(); }
+      document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+      return s;
+    })(%s, %s)
+    """
+
+    def _reveal_video(self, poster: str, skip) -> str:
+        try:
+            return self.page.js(self._REVEAL_VIDEO_JS % (json.dumps(poster), json.dumps(list(skip))),
+                                await_promise=True, timeout=15) or ""
+        except Exception:  # noqa: BLE001
+            return ""
 
     # ---------------- 发送 ----------------
     # 检查「文字真的进了输入框 + Send 按钮真的被渲染出来」。
@@ -754,6 +791,7 @@ class MuseEngine:
         t_start = time.time()
         stable_src, stable_n = "", 0
         last_txt, txt_stable = "", 0
+        next_reveal = 0.0
         while time.time() < deadline:
             if stop_event is not None and stop_event.is_set():
                 raise MuseGenerationError("Client đã ngắt kết nối, dừng tác vụ tạo")
@@ -783,6 +821,14 @@ class MuseEngine:
                     matching_atts.append(a)
 
             att = matching_atts[-1] if matching_atts else None
+            if expect == "video" and not att:
+                posters = [a for a in atts if a.get("vidHint") and a.get("iSrc")
+                           and a["iSrc"] not in baseline_sources]
+                if posters and time.time() >= next_reveal:
+                    next_reveal = time.time() + 8
+                    v = self._reveal_video(posters[-1]["iSrc"], baseline_sources)
+                    if v:
+                        return dict(posters[-1], vSrc=v, hasVideo=True, tid="video")
             if att:
                 src = att.get("src") or ""
                 v_src = att.get("vSrc") or ""
