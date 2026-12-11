@@ -636,11 +636,14 @@ class MuseEngine:
     # only mounts after the card is opened. Click the poster, read the player src, close.
     _REVEAL_VIDEO_JS = r"""
     (async function(poster, skip){
-      var bad = function(s){ return !s || s.indexOf('/videos/avatars/') >= 0 || skip.indexOf(s) >= 0; };
+      var vsrc = function(v){ return v.currentSrc || v.src || ((v.querySelector('source') || {}).src) || ''; };
+      // Page already has avatar/mascot videos: only a <video> that appears after opening the poster counts.
+      var before = new Set([].slice.call(document.querySelectorAll('video')).map(vsrc));
+      var bad = function(s){ return !s || before.has(s) || /avatar|hatch/i.test(s) || skip.indexOf(s) >= 0; };
       var pick = function(){
         var vs = [].slice.call(document.querySelectorAll('video'));
         for (var i = vs.length - 1; i >= 0; i--) {
-          var s = vs[i].currentSrc || vs[i].src || ((vs[i].querySelector('source') || {}).src) || '';
+          var s = vsrc(vs[i]);
           if (!bad(s)) return s;
         }
         return '';
