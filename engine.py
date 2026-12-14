@@ -34,6 +34,9 @@ ESSENTIAL_COOKIES = ("hatch_sess", "hatch_gw", "hatch_vml",
                      "hatch_native_auth_device")
 
 
+_MASCOT_RE = re.compile(r"/avatars?/|hatch_[a-z_]+\.(?:mp4|webm)", re.I)
+
+
 class MuseAuthError(RuntimeError):
     pass
 
@@ -800,7 +803,10 @@ class MuseEngine:
                 raise MuseGenerationError("Client đã ngắt kết nối, dừng tác vụ tạo")
             time.sleep(0.6)
             self._scroll_bottom()
-            atts = self.attachments()
+            # Muse's mascot (Rocky) animations are <video>s served from /videos/avatars/hatch_*.mp4;
+            # they can sit in a result card while generating and must never count as output.
+            atts = [a for a in self.attachments()
+                    if not any(_MASCOT_RE.search(a.get(k) or "") for k in ("src", "vSrc", "iSrc"))]
             # 严格按期望类型挑选附件，绝不接受跨模态兜底（如将视频请求降级为图片封面）
             matching_atts = []
             for a in atts:
