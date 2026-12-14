@@ -24,7 +24,6 @@ export default function BatchPage() {
   const [prompts, setPrompts] = useState<string[]>([]);
   const [kind, setKind] = useState<"image" | "video">("image");
   const [size, setSize] = useState("1280x720");
-  const [duration, setDuration] = useState(10);
   const [concurrency, setConcurrency] = useState(1);
   const [accountId, setAccountId] = useState<string>("auto");
   const [accounts, setAccounts] = useState<Account[]>([]);
@@ -79,7 +78,6 @@ export default function BatchPage() {
         prompts,
         kind,
         size,
-        duration,
         concurrency,
         account_id: accountId === "auto" ? null : accountId,
       });
@@ -142,17 +140,6 @@ export default function BatchPage() {
                     </SelectContent>
                   </Select>
                 </div>
-                {kind === "video" && (
-                  <div className="space-y-2">
-                    <Label>Giây</Label>
-                    <Select value={String(duration)} onValueChange={(v) => v && setDuration(Number(v))}>
-                      <SelectTrigger className="w-24"><SelectValue /></SelectTrigger>
-                      <SelectContent>
-                        {[5, 10, 15, 20, 30, 60].map((d) => <SelectItem key={d} value={String(d)}>{d}</SelectItem>)}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                )}
                 <div className="space-y-2">
                   <Label>Song song</Label>
                   <Select value={String(concurrency)} onValueChange={(v) => v && setConcurrency(Number(v))}>

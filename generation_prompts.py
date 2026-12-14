@@ -11,12 +11,12 @@ def build_prompt(r, kind):
     vi = language(r.prompt,r.prompt_language)=='vi'
     ar=(r.aspect_ratio or r.size or '').lower()
     ratio='9:16' if any(x in ar for x in ('9:16','9/16','portrait','720x1280','1080x1920')) else ('16:9' if any(x in ar for x in ('16:9','16/9','landscape','1280x720','1920x1080')) else ('4:3' if '4:3' in ar else ('3:4' if '3:4' in ar else '1:1')))
-    duration=getattr(r,'duration',None) or 10
+    # ponytail: Muse ignores requested length (always ~10s); duration stays in API for compat, user states seconds in prompt
     refs=r.reference_images or []
     has_ref=bool(refs or r.reference_image or r.image or getattr(r,'image_url',None) or getattr(r,'images',None))
     coherent=r.generation_mode=='coherent'
     if vi:
-        parts=[f"Tạo một {'video dài '+str(duration)+' giây' if kind=='video' else 'ảnh'}, tỷ lệ {ratio}."]
+        parts=[f"Tạo một {'video' if kind=='video' else 'ảnh'}, tỷ lệ {ratio}."]
         parts.append('Đây là một cảnh trong cùng kịch bản. Giữ nhất quán nhân vật, khuôn mặt, trang phục, đạo cụ và phong cách từ bộ ảnh tham chiếu và các cảnh trước trong hội thoại. Chỉ tạo riêng cảnh mô tả bên dưới; không gộp nhiều cảnh thành một video dài.' if coherent else 'Tạo kết quả độc lập cho yêu cầu này, không lấy ngữ cảnh hay nhân vật từ các hội thoại trước.')
         names={'character':'nhận dạng nhân vật','background':'bối cảnh nền','scene':'bố cục cảnh','first_frame':'khung hình đầu','reference':'tham khảo hình ảnh'}
         if refs:
@@ -26,7 +26,7 @@ def build_prompt(r, kind):
         if coherent and r.continuity_notes:parts.append('Quy ước chung cho chuỗi: '+r.continuity_notes.strip())
         parts.append('Mô tả cảnh:\n'+r.prompt.strip())
     else:
-        parts=[f"Create one {str(duration)+'-second video' if kind=='video' else 'image'} with a {ratio} aspect ratio."]
+        parts=[f"Create one {'video' if kind=='video' else 'image'} with a {ratio} aspect ratio."]
         parts.append('This is one scene in the same story sequence. Keep the character identities, faces, clothing, props and visual style consistent with the reference images and earlier scenes in this conversation. Generate only the scene below; do not combine the sequence into one long video.' if coherent else 'Generate an independent result for this request. Do not reuse characters or context from previous conversations.')
         names={'character':'character identity','background':'background','scene':'scene and composition','first_frame':'starting frame','reference':'visual reference'}
         if refs:

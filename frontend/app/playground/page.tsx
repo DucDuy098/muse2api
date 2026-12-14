@@ -42,7 +42,6 @@ export default function PlaygroundPage() {
   const [accountId, setAccountId] = useState<string>("auto");
   const [kind, setKind] = useState<"image" | "video">("image");
   const [size, setSize] = useState("16:9");
-  const [duration, setDuration] = useState(10);
   const [prompt, setPrompt] = useState("");
   const [referenceImages, setReferenceImages] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
@@ -65,7 +64,6 @@ export default function PlaygroundPage() {
         size,
         account_id: accountId === "auto" ? null : accountId,
       };
-      if (kind === "video") body.duration = duration;
       if (referenceImages.length === 1) body.reference_image = referenceImages[0];
       else if (referenceImages.length > 1) body.reference_images = referenceImages;
       const path = kind === "image" ? "/admin/generate/image" : "/admin/generate/video";
@@ -112,17 +110,6 @@ export default function PlaygroundPage() {
                   </SelectContent>
                 </Select>
               </div>
-              {kind === "video" && (
-                <div className="space-y-2 w-28">
-                  <Label>Giây</Label>
-                  <Select value={String(duration)} onValueChange={(v) => v && setDuration(Number(v))}>
-                    <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
-                    <SelectContent>
-                      {[5, 10, 15, 20, 30, 60].map((d) => <SelectItem key={d} value={String(d)}>{d}</SelectItem>)}
-                    </SelectContent>
-                  </Select>
-                </div>
-              )}
             </div>
             <div className="space-y-2">
               <Label>Tài khoản tạo</Label>
