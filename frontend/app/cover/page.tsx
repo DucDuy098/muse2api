@@ -18,7 +18,7 @@ interface Attempt extends Task { prompt: string; at: number; frame?: "source" | 
 interface Segment {
   start: number; end: number; continues: boolean; tier: "micro" | "strong"; tier_guess: string; motion: number;
   frame_t: number; notes: string; prompt: string; image_prompt: string; warnings: string; vague: string[];
-  attempts: Attempt[]; clean: Task | null; use_clean: boolean; chosen?: string | null;
+  attempts: Attempt[]; clean: (Task & { cast?: string[] }) | null; use_clean: boolean; chosen?: string | null;
   chain?: boolean; waiting_chain?: boolean; chain_error?: string | null;
 }
 interface Project {
@@ -342,6 +342,14 @@ export default function CoverPage() {
                         </Button>
                         {s.clean && <span>{s.clean.status === "completed" ? "Xong" : s.clean.status === "failed" ? `Lỗi: ${s.clean.error}` : `Đang tạo… ${s.clean.progress ?? 0}%`}</span>}
                         {s.clean?.url && <img src={api.base + s.clean.url} alt="Khung sạch" className="h-24 rounded border" />}
+                        {s.clean && (() => {
+                          // a clean frame made for another cast (or before cast was recorded) still shows the old people
+                          const now = p.cast_lines.map((c) => c.name).join(", ");
+                          const made = s.clean.cast?.join(", ");
+                          if (made === undefined) return now && <span className="text-amber-600">Chưa rõ khung này đã gửi nhân vật nào — nên tạo lại</span>;
+                          if (made !== now) return <span className="text-amber-600">Tạo với: {made || "không thay ai"} — khác lựa chọn hiện tại, nên tạo lại</span>;
+                          return made && <span className="text-muted-foreground">Tạo với: {made}</span>;
+                        })()}
                         {s.clean?.status === "completed" && (
                           <label className="flex items-center gap-1">
                             <input type="checkbox" checked={s.use_clean} onChange={(e) => patch(i, { use_clean: e.target.checked })} />

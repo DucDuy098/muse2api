@@ -335,6 +335,34 @@ def cast_block(lines):
             '(khi tạo ảnh, Ảnh 1 là khung gốc, các ảnh mẫu giữ cùng số).\n')
 
 
+def replace_note(lines, prompt):
+    """Clean-frame instruction: Image 1 gives only the layout; the person in it must be swapped out.
+    Without it Muse Image edits Image 1 and keeps the source person (seen on real Muse)."""
+    from generation_prompts import language
+    nums = lambda c: f'{c["images"][0]}–{c["images"][-1]}' if len(c['images']) > 1 else str(c['images'][0])
+    chars = [c for c in lines if c['kind'] == 'character' and c['images']]
+    prods = [c for c in lines if c['kind'] == 'product' and c['images']]
+    if not chars and not prods:
+        return ''
+    vi = language(prompt) == 'vi'
+    out = []
+    if chars:
+        who = '; '.join(f'{c["name"]} (Ảnh {nums(c)})' + (f': {c["look"]}' if c['look'] else '') for c in chars) if vi else \
+              '; '.join(f'{c["name"]} (Image {nums(c)})' + (f': {c["look"]}' if c['look'] else '') for c in chars)
+        out.append(
+            f'THAY NGƯỜI: Ảnh 1 chỉ dùng để lấy bố cục, góc máy, ánh sáng, bối cảnh và tư thế. Không giữ người trong Ảnh 1: '
+            f'bỏ hẳn khuôn mặt, tóc, kính, trang phục, phụ kiện của người đó. Người trong ảnh kết quả là {who} — giữ đúng '
+            f'khuôn mặt, tóc, dáng theo ảnh mẫu; trang phục theo mô tả. Chỉ một người ở vị trí người cũ, không ghép ảnh.' if vi else
+            f'REPLACE THE PERSON: use Image 1 only for layout, camera angle, lighting, setting and pose. Do NOT keep the person '
+            f'in Image 1: drop their face, hair, glasses, clothing and accessories entirely. The person in the result is {who} — '
+            f'match the face, hair and build of the reference images; clothing as described. One person in the old person\'s '
+            f'place, no collage.')
+    for c in prods:
+        out.append(f'Sản phẩm trong ảnh là {c["name"]} (Ảnh {nums(c)}): đúng hình dạng, màu, chữ trên nhãn; không bịa chữ.' if vi else
+                   f'The product is {c["name"]} (Image {nums(c)}): exact shape, colour and label text; invent no text.')
+    return '\n'.join(out)
+
+
 def k_text(seg):
     return f'{seg["start"]:.2f} + k×{1 / SHEET_FPS:g} của video gốc (tức k×{1 / SHEET_FPS:g} giây tính từ đầu đoạn)'
 
@@ -713,15 +741,16 @@ def install(g):
         seg = seg_of(p, i)
         if not seg.get('image_prompt', '').strip():
             raise HTTPException(400, 'Chưa có prompt ảnh khung đầu sạch')
-        refs, _lines = cast_refs(p)
+        refs, lines = cast_refs(p)
         res = g['create_image_task'](g['ImageRequest'](
             prompt=seg['image_prompt'], size=f'{target_size(p["info"])[0]}x{target_size(p["info"])[1]}',
             reference_images=[data_url(pdir(pid) / f'first_{i}.jpg')] + [r for r, _ in refs],
-            reference_roles=['scene'] + [role for _, role in refs]), None, _=None)
+            reference_roles=['scene'] + [role for _, role in refs],
+            extra=replace_note(lines, seg['image_prompt']) or None), None, _=None)
         tid = json.loads(res.body)['id']
         with lock:
             p = load(pid)
-            seg_of(p, i).update(clean={'task_id': tid})
+            seg_of(p, i).update(clean={'task_id': tid, 'at': int(time.time()), 'cast': [c['name'] for c in lines]})
             save(p)
         return view(p)
 

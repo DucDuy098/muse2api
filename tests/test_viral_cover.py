@@ -298,6 +298,10 @@ def test_product_library_and_cover_cast_references(tmp_path):
 
     c.post(f'/admin/cover/{pid}/segments/0/clean')
     assert images[0].reference_roles == ['scene', 'character', 'character', 'reference']
+    # the person in the layout frame must be swapped out, in the image prompt's language (English here)
+    assert 'Do NOT keep the person' in images[0].extra and 'Lan (Image 2–3): tóc ngắn' in images[0].extra
+    assert 'Serum (Image 4)' in images[0].extra
+    assert c.get(f'/admin/cover/{pid}').json()['segments'][0]['clean']['cast'] == ['Lan', 'Serum']
 
     p = c.post(f'/admin/cover/{pid}/generate', json={'indexes': [0]}).json()
     v = calls['videos'][0]
