@@ -240,3 +240,69 @@ def test_chain_never_falls_back_to_an_older_previous_take(tmp_path):
     c.post(f'/admin/cover/{pid}/generate', json={})
     p = wait_for(c, pid, lambda p: p['segments'][1].get('chain_error'))
     assert len(p['segments'][1]['attempts']) == 1 and len(calls['videos']) == 3
+
+
+PNG = 'data:image/png;base64,' + __import__('base64').b64encode(b'\x89PNG\r\n\x1a\n' + b'0' * 64).decode()
+
+
+@needs_ff
+def test_product_library_and_cover_cast_references(tmp_path):
+    import characters
+    from fastapi import FastAPI
+    app, calls, tasks, images = FastAPI(), {'videos': [], 'chat': []}, {}, []
+    media = tmp_path / 'media'
+    media.mkdir()
+
+    def stream(cookies, prompt, exp, timeout, account_id=None, images=None):
+        calls['chat'].append((prompt, images))
+        yield '===VIDEO===\nngười giống Ảnh 2 cầm chai giống Ảnh 4\n===IMAGE===\nnew frame\n===NOTES===\n'
+
+    async def create_video(req, _=None):
+        calls['videos'].append(req)
+        tasks['t0'] = {'status': 'queued', 'result': None}
+        return {'id': 't0'}
+
+    def create_image_task(req, key=None, _=None):
+        images.append(req)
+        return SimpleNamespace(body=json.dumps({'id': 'img_1'}).encode())
+
+    g = {'app': app, 'webauth': SimpleNamespace(require_role=lambda r: (lambda: {'role': 'owner'})),
+         'store': SimpleNamespace(get_task=tasks.get, pick_account=lambda **k: {'id': 'a1', 'cookies': {}}),
+         'CFG': SimpleNamespace(data_dir=str(tmp_path), media_dir=str(media), chat_timeout=60),
+         'safe_chat_stream': stream, 'create_video': create_video, 'VideoRequest': lambda **k: SimpleNamespace(**k),
+         'create_image_task': create_image_task, 'ImageRequest': lambda **k: SimpleNamespace(**k),
+         'media_url': lambda n: '/v1/media/' + n}
+    characters.install(g)
+    vc.install(g)
+    c = TestClient(app)
+
+    # product library: up to 4 images, own routes and messages
+    assert c.post('/admin/products', json={'name': 'Serum', 'images': [PNG] * 5}).status_code == 422
+    prod = c.post('/admin/products', json={'name': 'Serum', 'look': 'chai thuỷ tinh xanh, nhãn trắng "AQUA"', 'images': [PNG]}).json()
+    assert prod['id'].startswith('prod_') and c.get(prod['image_urls'][0]).status_code == 200
+    r = c.post('/admin/products', json={'name': 'serum'})
+    assert r.status_code == 409 and 'sản phẩm' in r.json()['detail']
+    char = c.post('/admin/characters', json={'name': 'Lan', 'look': 'tóc ngắn', 'images': [PNG, PNG]}).json()
+
+    src = tmp_path / 'in.mp4'
+    make_source(src)
+    pid = c.post('/admin/cover', files={'file': ('in.mp4', src.read_bytes(), 'video/mp4')}).json()['id']
+    assert c.patch(f'/admin/cover/{pid}/cast', json={'characters': ['char_nope']}).status_code == 404
+    p = c.patch(f'/admin/cover/{pid}/cast', json={'characters': [char['id']], 'product': prod['id']}).json()
+    assert [(x['name'], x['images']) for x in p['cast_lines']] == [('Lan', [2, 3]), ('Serum', [4])]
+
+    c.post(f'/admin/cover/{pid}/segments/0/write', json={})
+    prompt, sent = calls['chat'][0]
+    assert len(sent) == 5 and sent[2] == PNG  # sheet, grid, then 2 character + 1 product images
+    assert 'Nhân vật Lan — Ảnh 2, 3 khi tạo video (là Ảnh 3, 4 trong tin nhắn này)' in prompt and 'AQUA' in prompt
+
+    c.post(f'/admin/cover/{pid}/segments/0/clean')
+    assert images[0].reference_roles == ['scene', 'character', 'character', 'reference']
+
+    p = c.post(f'/admin/cover/{pid}/generate', json={'indexes': [0]}).json()
+    v = calls['videos'][0]
+    assert v.reference_roles == ['first_frame', 'character', 'character', 'reference'] and v.reference_images[1] == PNG
+    assert p['segments'][0]['attempts'][0]['cast'] == ['Lan', 'Serum']
+
+    c.delete(f'/admin/products/{prod["id"]}')  # deleted library item is skipped, not an error
+    assert [x['name'] for x in c.get(f'/admin/cover/{pid}').json()['cast_lines']] == ['Lan']

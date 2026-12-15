@@ -268,12 +268,13 @@ def _audio_lines(audio, start, end):
     return '; '.join(parts) + '. Không dùng lại bài nhạc gốc; viết nhạc/tiếng cùng nhịp.'
 
 
-def cover_prompt(project, i, lang='vi'):
+def cover_prompt(project, i, lang='vi', cast=None):
     seg, info = project['segments'][i], project['info']
     n, L = len(project['segments']), round(seg['end'] - seg['start'], 2)
     cuts = [round(c - seg['start'], 2) for c in project['cuts'] if seg['start'] < c < seg['end']]
     template = (MICRO_TEMPLATE if seg['tier'] == 'micro' else STRONG_TEMPLATE).format(L=L, ratio=ratio_text(info))
-    notes = seg.get('notes', '').strip() or 'Giữ nguyên nhân vật, trang phục, bối cảnh như ảnh khung đầu.'
+    notes = seg.get('notes', '').strip() or ('Thay theo danh sách bên dưới; còn lại giữ như video gốc.' if cast else
+                                             'Giữ nguyên nhân vật, trang phục, bối cảnh như ảnh khung đầu.')
     cont = ''
     if seg.get('continues') and i > 0 and project['segments'][i - 1].get('prompt'):
         cont = (f'\nĐoạn này nối tiếp đoạn {i} trong CÙNG một cú máy. Mở đầu prompt bằng câu: "Đây là đoạn {i + 1} của video, '
@@ -295,7 +296,7 @@ Số đo bằng máy (dùng đúng các số này, không tự ước lại):
 - Âm thanh: {_audio_lines(project.get('audio'), seg['start'], seg['end'])}
 
 Yêu cầu của người dùng: {notes}
-{cont}
+{cast_block(cast)}{cont}
 Quy tắc viết:
 - Đọc toạ độ từ Ảnh 2 và ghi số % vào prompt; ghi rõ máy đứng yên hay di chuyển và chiều di chuyển.
 - Không dùng từ chung chung (cao cấp, tuyệt đẹp, điện ảnh, mượt mà, siêu thực 8K, đầy cảm xúc...). Thay bằng thông số máy quay và vật lý thực thi được: độ sâu trường ảnh, hướng và nhiệt độ màu ánh sáng, trọng tâm cơ thể, tốc độ thực 1x, hạt nhiễu điện thoại, nhòe chuyển động nhẹ.
@@ -314,17 +315,37 @@ Trả lời đúng 3 phần với các dòng phân cách sau, không thêm gì k
 (ghi chú ngắn tiếng Việt: những gì phát hiện ở khung đầu, rủi ro với Muse như gương lớn, túi nhỏ khi nhảy, thoại dài)"""
 
 
+def cast_block(lines):
+    """Library characters/products that replace the source ones. Video numbering: Image 1 = start frame,
+    library images from 2; in the chat message they are one later (sheet and grid come first)."""
+    if not lines:
+        return ''
+    rows = []
+    for c in lines:
+        nums = c['images']
+        where = (f' — Ảnh {", ".join(map(str, nums))} khi tạo video (là Ảnh {", ".join(str(n + 1) for n in nums)} trong tin nhắn này)'
+                 if nums else ' — không có ảnh mẫu')
+        rows.append(f'- {c["noun"].capitalize()} {c["name"]}{where}' + (f': {c["look"]}' if c['look'] else ''))
+    return ('\nThay thế bắt buộc, lấy từ thư viện của người dùng:\n' + '\n'.join(rows) +
+            '\nNgười trong video gốc phải được thay bằng nhân vật trên (nếu có), sản phẩm thay bằng sản phẩm trên (nếu có). '
+            'Khi tạo video, Ảnh 1 là khung hình đầu và các ảnh mẫu mang số như trên: trong prompt video gọi đúng số ảnh '
+            '(ví dụ "người giống Ảnh 2"), giữ đúng khuôn mặt, tóc, trang phục của nhân vật và đúng hình dạng, màu, chữ trên nhãn '
+            'của sản phẩm theo ảnh; bố cục, chuyển động, nhịp giữ như video gốc. Không bịa chữ trên nhãn hay công dụng sản phẩm. '
+            'Prompt ảnh khung đầu sạch cũng phải đặt nhân vật/sản phẩm thay thế vào đúng bố cục khung gốc '
+            '(khi tạo ảnh, Ảnh 1 là khung gốc, các ảnh mẫu giữ cùng số).\n')
+
+
 def k_text(seg):
     return f'{seg["start"]:.2f} + k×{1 / SHEET_FPS:g} của video gốc (tức k×{1 / SHEET_FPS:g} giây tính từ đầu đoạn)'
 
 
-def revise_prompt(project, i, issue, lang='vi'):
+def revise_prompt(project, i, issue, lang='vi', cast=None):
     seg = project['segments'][i]
     return f"""Bạn là kỹ sư prompt cho Muse Video. Một video đã tạo từ prompt bên dưới bị lệch so với video gốc.
 CHỈ trả lời bằng văn bản. KHÔNG tạo ảnh hay video.
 Ảnh 1: bảng khung hình video GỐC của đoạn (2 khung/giây, trái→phải, trên→dưới). Ảnh 2: bảng khung hình video ĐÃ TẠO, cùng cách xếp và cùng mốc giây.
 Lỗi người dùng thấy: {issue.strip() or 'chưa mô tả; tự so sánh hai bảng'}
-
+{cast_block(cast)}
 Làm theo thứ tự:
 1. So sánh cùng mốc giây, xác định chiều bị lệch: toạ độ bố cục / máy quay tự dịch chuyển / mỏ neo / biên độ động tác / ánh sáng và da / âm thanh và nhịp.
 2. Chỉ sửa 1–2 mục gây lệch; các mục đã đúng giữ nguyên văn.
@@ -466,7 +487,32 @@ def install(g):
             if s.get('clean'):
                 s['clean'] = {**s['clean'], **task_view(s['clean']['task_id'])}
             s['vague'] = vague_words(s.get('prompt'))
+        out['cast'] = out.get('cast') or {'characters': [], 'product': None}
+        out['cast_lines'] = cast_refs(p, data=False)[1]
         return out
+
+    MAX_CAST_IMAGES = 7  # Muse takes 8 images per message and the start frame is one of them
+
+    def cast_refs(p, data=True):
+        """Library images of the project's cast in send order + labels numbered after the start frame.
+        A deleted library item is skipped, not an error."""
+        cast = p.get('cast') or {}
+        sources = [(g.get('character_library'), cid, 'character', 'nhân vật') for cid in cast.get('characters', [])]
+        if cast.get('product'):
+            sources.append((g.get('product_library'), cast['product'], 'reference', 'sản phẩm'))
+        refs, lines = [], []
+        for lib, cid, role, noun in sources:
+            if not lib or cid not in lib.items:
+                continue
+            item = lib.items[cid]
+            room = MAX_CAST_IMAGES - len(refs)
+            imgs = (lib.images_data(cid) if data else item['images'])[:max(0, room)]
+            first = len(refs) + 2
+            refs += [(x, role) for x in imgs]
+            lines.append({'kind': 'product' if role == 'reference' else 'character', 'id': cid, 'noun': noun,
+                          'name': item['name'], 'look': item.get('look', ''),
+                          'images': list(range(first, first + len(imgs))), 'dropped': len(item['images']) - len(imgs)})
+        return refs, lines
 
     def data_url(path):
         return 'data:image/jpeg;base64,' + base64.b64encode(Path(path).read_bytes()).decode()
@@ -508,6 +554,10 @@ def install(g):
         indexes: list[int] | None = None
         account_id: str | None = Field(default=None, max_length=100)
         lang: str = Field(default='vi', pattern='^(vi|en)$')
+
+    class CastRequest(BaseModel):
+        characters: list[str] = Field(default=[], max_length=3)
+        product: str | None = Field(default=None, max_length=100)
 
     class AssembleRequest(BaseModel):
         keep_audio: bool = False
@@ -572,6 +622,20 @@ def install(g):
             raise HTTPException(404, 'Không có file')
         return FileResponse(f)
 
+    @app.patch('/admin/cover/{pid}/cast')
+    def set_cast(pid: str, req: CastRequest, _=Depends(member)):
+        chars = list(dict.fromkeys(req.characters))
+        lib, plib = g.get('character_library'), g.get('product_library')
+        if any(not lib or c not in lib.items for c in chars):
+            raise HTTPException(404, 'Không tìm thấy nhân vật trong thư viện')
+        if req.product and (not plib or req.product not in plib.items):
+            raise HTTPException(404, 'Không tìm thấy sản phẩm trong thư viện')
+        with lock:
+            p = load(pid)
+            p['cast'] = {'characters': chars, 'product': req.product}
+            save(p)
+        return view(p)
+
     @app.patch('/admin/cover/{pid}/segments/{i}')
     def patch_segment(pid: str, i: int, req: SegmentPatch, _=Depends(member)):
         with lock:
@@ -601,7 +665,9 @@ def install(g):
         p = load(pid)
         seg_of(p, i)
         d = pdir(pid)
-        reply = await vision_chat(cover_prompt(p, i, req.lang), [data_url(d / f'sheet_{i}.jpg'), data_url(d / f'grid_{i}.jpg')])
+        refs, lines = cast_refs(p)
+        reply = await vision_chat(cover_prompt(p, i, req.lang, lines),
+                                  [data_url(d / f'sheet_{i}.jpg'), data_url(d / f'grid_{i}.jpg')] + [r for r, _ in refs])
         try:
             parts = parse_sections(reply)
         except ValueError as exc:
@@ -628,7 +694,9 @@ def install(g):
                                     seg['end'] - seg['start'])
         except RuntimeError as exc:
             raise HTTPException(400, str(exc))
-        reply = await vision_chat(revise_prompt(p, i, req.issue, req.lang), [data_url(d / f'sheet_{i}.jpg'), data_url(out)])
+        refs, lines = cast_refs(p)
+        reply = await vision_chat(revise_prompt(p, i, req.issue, req.lang, lines),
+                                  [data_url(d / f'sheet_{i}.jpg'), data_url(out)] + [r for r, _ in refs])
         try:
             parts = parse_sections(reply, ('VIDEO', 'CHANGES'))
         except ValueError as exc:
@@ -645,9 +713,11 @@ def install(g):
         seg = seg_of(p, i)
         if not seg.get('image_prompt', '').strip():
             raise HTTPException(400, 'Chưa có prompt ảnh khung đầu sạch')
+        refs, _lines = cast_refs(p)
         res = g['create_image_task'](g['ImageRequest'](
             prompt=seg['image_prompt'], size=f'{target_size(p["info"])[0]}x{target_size(p["info"])[1]}',
-            reference_images=[data_url(pdir(pid) / f'first_{i}.jpg')], reference_roles=['scene']), None, _=None)
+            reference_images=[data_url(pdir(pid) / f'first_{i}.jpg')] + [r for r, _ in refs],
+            reference_roles=['scene'] + [role for _, role in refs]), None, _=None)
         tid = json.loads(res.body)['id']
         with lock:
             p = load(pid)
@@ -680,15 +750,18 @@ def install(g):
     async def submit(pid, i, prompt, frame, source, lang, account_id):
         raw = Path(frame).read_bytes()
         mime = 'image/png' if raw.startswith(b'\x89PNG') else ('image/webp' if raw[8:12] == b'WEBP' else 'image/jpeg')
-        w, h = target_size(load(pid)['info'])
+        p = load(pid)
+        w, h = target_size(p['info'])
+        refs, lines = cast_refs(p)
         res = await g['create_video'](g['VideoRequest'](
             prompt=prompt, size=f'{w}x{h}', duration=10, prompt_language=lang, account_id=account_id,
-            reference_images=[f'data:{mime};base64,' + base64.b64encode(raw).decode()],
-            reference_roles=['first_frame']), _=None)
+            reference_images=[f'data:{mime};base64,' + base64.b64encode(raw).decode()] + [r for r, _ in refs],
+            reference_roles=['first_frame'] + [role for _, role in refs]), _=None)
         with lock:
             p = load(pid)
             s = p['segments'][i]
-            s['attempts'].append({'task_id': res['id'], 'prompt': prompt, 'at': int(time.time()), 'frame': source})
+            s['attempts'].append({'task_id': res['id'], 'prompt': prompt, 'at': int(time.time()), 'frame': source,
+                                  'cast': [c['name'] for c in lines]})
             s.pop('waiting_chain', None)
             s.pop('chain_error', None)
             save(p)

@@ -10,12 +10,26 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 
-export const MAX_CHARACTER_IMAGES = 2;
+// Characters and products share one library form; only labels, limits and the API route differ.
+export const LIBRARY_KINDS = {
+  character: {
+    api: "/admin/characters", noun: "nhân vật", maxImages: 2, lookLabel: "Ngoại hình cố định",
+    lookPlaceholder: "Tuổi, dáng người, khuôn mặt, tóc, râu, trang phục, màu chủ đạo, vũ khí/đạo cụ",
+    imagesLabel: "Ảnh mẫu (tối đa 2: ví dụ chính diện và toàn thân)",
+  },
+  product: {
+    api: "/admin/products", noun: "sản phẩm", maxImages: 4, lookLabel: "Mô tả cố định",
+    lookPlaceholder: "Loại, kích thước, màu, chất liệu, bao bì, chữ trên nhãn đúng từng chữ, công dụng được phép nói",
+    imagesLabel: "Ảnh sản phẩm (tối đa 4: mặt trước, mặt sau, bên cạnh, cận nhãn)",
+  },
+} as const;
+export type LibraryKind = keyof typeof LIBRARY_KINDS;
 
 // An image slot is either a stored file of this character or a freshly picked data URL.
 interface Slot { value: string; src: string }
 
-export function CharacterForm({ initial, onSaved, onCancel }: {
+export function CharacterForm({ initial, onSaved, onCancel, kind = "character" }: {
+  kind?: LibraryKind;
   initial?: Partial<LibraryCharacter>;
   onSaved: (c: LibraryCharacter) => void;
   onCancel?: () => void;
@@ -25,18 +39,20 @@ export function CharacterForm({ initial, onSaved, onCancel }: {
   const [slots, setSlots] = useState<Slot[]>(
     (initial?.images ?? []).map((value, i) => ({ value, src: api.base + (initial?.image_urls?.[i] ?? "") })));
   const [saving, setSaving] = useState(false);
+  const k = LIBRARY_KINDS[kind];
+  const max = k.maxImages;
 
   async function save() {
     setSaving(true);
     try {
       const body = { name, look, images: slots.map((s) => s.value) };
       const c = initial?.id
-        ? await api.put<LibraryCharacter>(`/admin/characters/${initial.id}`, body)
-        : await api.post<LibraryCharacter>("/admin/characters", body);
+        ? await api.put<LibraryCharacter>(`${k.api}/${initial.id}`, body)
+        : await api.post<LibraryCharacter>(k.api, body);
       toast.success(`Đã lưu ${c.name} vào thư viện`);
       onSaved(c);
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : "Không lưu được nhân vật");
+      toast.error(err instanceof ApiError ? err.message : `Không lưu được ${k.noun}`);
     } finally {
       setSaving(false);
     }
@@ -49,19 +65,19 @@ export function CharacterForm({ initial, onSaved, onCancel }: {
         <Input id="char-name" value={name} maxLength={200} onChange={(e) => setName(e.target.value)} />
       </div>
       <div className="space-y-1">
-        <Label htmlFor="char-look">Ngoại hình cố định</Label>
+        <Label htmlFor="char-look">{k.lookLabel}</Label>
         <Textarea id="char-look" rows={3} maxLength={2000} value={look} onChange={(e) => setLook(e.target.value)}
-          placeholder="Tuổi, dáng người, khuôn mặt, tóc, râu, trang phục, màu chủ đạo, vũ khí/đạo cụ" />
+          placeholder={k.lookPlaceholder} />
       </div>
       <div className="space-y-1">
-        <Label htmlFor="char-images">Ảnh mẫu (tối đa {MAX_CHARACTER_IMAGES}: ví dụ chính diện và toàn thân)</Label>
+        <Label htmlFor="char-images">{k.imagesLabel}</Label>
         <Input id="char-images" type="file" accept="image/png,image/jpeg,image/webp" multiple
-          disabled={slots.length >= MAX_CHARACTER_IMAGES}
+          disabled={slots.length >= max}
           onChange={async (e) => {
             const files = e.target.files;
             if (!files?.length) return;
             const urls = await filesToDataUrls(files);
-            setSlots((s) => [...s, ...urls.map((u) => ({ value: u, src: u }))].slice(0, MAX_CHARACTER_IMAGES));
+            setSlots((s) => [...s, ...urls.map((u) => ({ value: u, src: u }))].slice(0, max));
             e.target.value = "";
           }} />
         {slots.length > 0 && (

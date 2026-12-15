@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Trash2 } from "lucide-react";
 import { api, ApiError } from "@/lib/api";
-import type { Account } from "@/lib/types";
+import type { Account, LibraryCharacter } from "@/lib/types";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -28,6 +28,8 @@ interface Project {
   frames: { name: string; t: number }[];
   segments: Segment[];
   assembly: { status: string; filename?: string; url?: string; error?: string; keep_audio?: boolean } | null;
+  cast: { characters: string[]; product: string | null };
+  cast_lines: { kind: "character" | "product"; id: string; name: string; images: number[]; dropped: number }[];
 }
 interface ProjectRow { id: string; name: string; created: number; duration: number; segments: number }
 
@@ -45,6 +47,8 @@ export default function CoverPage() {
   const [accountId, setAccountId] = useState("auto");
   const [keepAudio, setKeepAudio] = useState(false);
   const [issues, setIssues] = useState<Record<number, string>>({});
+  const [chars, setChars] = useState<LibraryCharacter[]>([]);
+  const [products, setProducts] = useState<LibraryCharacter[]>([]);
   const fileRef = useRef<HTMLInputElement>(null);
   const nameRef = useRef<HTMLInputElement>(null);
 
@@ -58,6 +62,8 @@ export default function CoverPage() {
   useEffect(() => {
     loadRows();
     api.get<{ accounts: Account[] }>("/admin/accounts").then((d) => setAccounts(d.accounts)).catch(() => {});
+    api.get<LibraryCharacter[]>("/admin/characters").then(setChars).catch(() => {});
+    api.get<LibraryCharacter[]>("/admin/products").then(setProducts).catch(() => {});
     let last: string | null = null;
     try { last = localStorage.getItem(LAST_KEY); } catch { /* storage blocked */ }
     if (last) open(last);
@@ -125,6 +131,9 @@ export default function CoverPage() {
     }
   };
   const allDone = !!p && p.segments.every((s) => s.attempts.some((a) => a.status === "completed"));
+  const setCast = (cast: Project["cast"]) =>
+    act("cast", () => api.patch<Project>(`/admin/cover/${p!.id}/cast`, cast));
+  const imgRange = (n: number[]) => (n.length > 1 ? `Ảnh ${n[0]}–${n[n.length - 1]}` : n.length ? `Ảnh ${n[0]}` : "không có ảnh");
 
   return (
     <div className="space-y-4 max-w-6xl">
@@ -201,6 +210,59 @@ export default function CoverPage() {
                   </Button>
                 </div>
               </div>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader><CardTitle className="text-base">Nhân vật và sản phẩm thay thế</CardTitle></CardHeader>
+            <CardContent className="space-y-3 text-sm">
+              <p className="text-muted-foreground">
+                Chọn từ thư viện để thay người và sản phẩm trong video mẫu. Ảnh mẫu được gửi kèm cho Muse khi viết prompt, khi tạo khung sạch và khi tạo video
+                (tối đa 7 ảnh, sau khung hình đầu).
+              </p>
+              <div className="space-y-1">
+                <Label>Nhân vật (tối đa 3)</Label>
+                {chars.length === 0 ? <div className="text-muted-foreground">Thư viện chưa có nhân vật — thêm ở trang Nhân vật.</div> : (
+                  <div className="flex flex-wrap gap-2">
+                    {chars.map((c) => {
+                      const on = p.cast.characters.includes(c.id);
+                      return (
+                        <label key={c.id} className={`flex items-center gap-2 rounded border px-2 py-1 ${on ? "border-primary" : "border-border"}`}>
+                          <input type="checkbox" checked={on} disabled={!!busy || (!on && p.cast.characters.length >= 3)}
+                            onChange={() => setCast({ ...p.cast, characters: on ? p.cast.characters.filter((x) => x !== c.id) : [...p.cast.characters, c.id] })} />
+                          {c.image_urls[0] && <img src={api.base + c.image_urls[0]} alt="" className="h-8 w-8 rounded object-cover" />}
+                          {c.name}
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+              <div className="space-y-1">
+                <Label>Sản phẩm</Label>
+                <Select value={p.cast.product ?? "none"} onValueChange={(v) => v && setCast({ ...p.cast, product: v === "none" ? null : v })}>
+                  <SelectTrigger className="w-72">
+                    <SelectValue>{products.find((x) => x.id === p.cast.product)?.name ?? "Không thay sản phẩm"}</SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="none">Không thay sản phẩm</SelectItem>
+                    {products.map((x) => <SelectItem key={x.id} value={x.id}>{x.name}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+                {products.length === 0 && <div className="text-muted-foreground">Thư viện chưa có sản phẩm — thêm ở trang Sản phẩm.</div>}
+              </div>
+              {p.cast_lines.length > 0 && (
+                <div className="rounded bg-muted p-2 space-y-1">
+                  <div>Khi tạo video: Ảnh 1 là khung hình đầu; {p.cast_lines.map((c) =>
+                    `${imgRange(c.images)} là ${c.kind === "product" ? "sản phẩm" : "nhân vật"} ${c.name}${c.dropped ? ` (bỏ ${c.dropped} ảnh vì quá giới hạn)` : ""}`).join("; ")}.</div>
+                  {p.cast.characters.length > 0 && (
+                    <div className="text-muted-foreground">
+                      Khung đầu gốc vẫn là người trong video mẫu. Sau khi Viết prompt, mở “Khung đầu sạch” ở đoạn mở đầu mỗi cảnh, tạo khung sạch rồi chọn “Dùng khung sạch”;
+                      các đoạn nối tiếp sẽ nối từ khung đã có nhân vật mới. Viết lại prompt sau khi đổi lựa chọn ở đây.
+                    </div>
+                  )}
+                </div>
+              )}
             </CardContent>
           </Card>
 
