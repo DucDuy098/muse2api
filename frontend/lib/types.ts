@@ -63,6 +63,15 @@ export interface MediaItem {
   account_label?: string;
 }
 
+export interface FilmJob {
+  id: string;
+  status: "running" | "done" | "error";
+  progress: number;
+  filename?: string;
+  url?: string;
+  error?: string;
+}
+
 export interface BatchItem {
   index: number;
   prompt: string;

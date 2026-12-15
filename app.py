@@ -1971,6 +1971,8 @@ def admin_media(account_id: str|None=None,_=Depends(webauth.require_role("viewer
             if not os.path.isfile(p):
                 continue
             ext = os.path.splitext(name)[1].lower()
+            if ext not in (".mp4", ".webm", ".mov", ".png", ".jpg", ".jpeg", ".webp", ".gif"):
+                continue  # film subtitles (.srt) and other sidecar files are not library cards
             items.append({"name": name, "url": media_url(name), "bytes": os.path.getsize(p),
                           "mtime": int(os.path.getmtime(p)),
                           "kind": "video" if ext in (".mp4", ".webm", ".mov") else "image"})
@@ -2591,6 +2593,9 @@ _install_studio_chat(globals())
 
 from generation_sequence import install as _install_generation_sequence
 _install_generation_sequence(globals())
+
+from film_merge import install as _install_film_merge
+_install_film_merge(globals())
 
 from task_tools import install as _install_task_tools
 _install_task_tools(globals())
