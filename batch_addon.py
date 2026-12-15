@@ -81,6 +81,7 @@ def install(g):
                         result=json.loads(res.body)
                     else:
                         args['duration']=b['duration']
+                        args['resend_references']=bool(row.get('resend_refs'))
                         result=asyncio.run(g['create_video'](g['VideoRequest'](**args),_=None))
                     with lock:
                         if row.get('previous_attempts'):
@@ -129,6 +130,8 @@ def install(g):
         if not isinstance(prompts,list) or not 1<=len(prompts)<=500 or any(not isinstance(x,str) or not x.strip() or len(x)>30000 for x in prompts): raise HTTPException(400,'Cần 1–500 prompt hợp lệ')
         dialogues=d.get('dialogues')
         if dialogues is not None and (not isinstance(dialogues,list) or len(dialogues)!=len(prompts) or any(not isinstance(x,str) or len(x)>5000 for x in dialogues)): raise HTTPException(400,'Lời thoại phải khớp số prompt')
+        resend_every=d.get('resend_every',0)
+        if not isinstance(resend_every,int) or not 0<=resend_every<=500: raise HTTPException(400,'Gửi lại ảnh mẫu: số cảnh không hợp lệ')
         if d.get('kind') not in ('image','video'): raise HTTPException(400,'Loại không hợp lệ')
         try: concurrency=int(d.get('concurrency',1)); duration=int(d.get('duration',10))
         except (ValueError,TypeError): raise HTTPException(400,'Thông số không hợp lệ')
@@ -152,7 +155,8 @@ def install(g):
         with lock:
             if any(b.get('account_id')==account and any(r['status'] in ('queued','submitting','running') for r in b['items']) for b in batches.values()): raise HTTPException(409,'Tài khoản này đang có lô chưa xong. Chọn tài khoản khác hoặc hoàn tất/dừng lô cũ.')
             bid='batch_'+uuid.uuid4().hex
-            batches[bid]={'id':bid,'created_at':time.time(),'kind':d['kind'],'size':size,'duration':duration,'concurrency':concurrency,'items':[{'index':i+1,'prompt':x.strip(),'status':'queued',**({'dialogue':dialogues[i]} if dialogues else {})} for i,x in enumerate(prompts)]}
+            batches[bid]={'id':bid,'created_at':time.time(),'kind':d['kind'],'size':size,'duration':duration,'concurrency':concurrency,'items':[{'index':i+1,'prompt':x.strip(),'status':'queued',**({'dialogue':dialogues[i]} if dialogues else {}),
+                                                      **({'resend_refs':True} if resend_every and i and i%resend_every==0 else {})} for i,x in enumerate(prompts)]}
             batches[bid].update(account_id=account,reference_files=documents,reference_images=references,reference_roles=roles,generation_mode=mode,prompt_language=lang,continuity_notes=notes); save()
         start_worker(bid)
         return {'id':bid}

@@ -5,17 +5,19 @@ import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 import { ArrowDown, ArrowUp, Plus, X } from "lucide-react";
 import { api, ApiError } from "@/lib/api";
-import type { Account, ScriptCharacter, ScriptPlan, ScriptScene } from "@/lib/types";
-import { filesToDataUrls } from "@/lib/utils";
+import type { Account, LibraryCharacter, ScriptCharacter, ScriptPlan, ScriptScene } from "@/lib/types";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { CharacterForm } from "@/components/character-form";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 
 const DRAFT_KEY = "script-draft-v1";
-const MAX_REFS = 8;
+const MAX_REFS = 8; // one sequence carries at most 8 reference images
 const SIZES: Record<string, string> = { "1280x720": "Ngang 16:9", "720x1280": "Dọc 9:16" };
 
 interface Draft { script: string; sceneCount: string; plan: ScriptPlan | null }
@@ -40,6 +42,16 @@ function textToLines(text: string) {
 }
 
 const emptyScene = (): ScriptScene => ({ visual: "", characters: [], dialogue: [], camera: "" });
+const nameKey = (s: string) => s.trim().replace(/\s+/g, " ").toLocaleLowerCase("vi");
+const findByName = (lib: LibraryCharacter[], name: string) => lib.find((c) => nameKey(c.name) === nameKey(name));
+
+// Characters known to the library take its fixed look and get linked so their reference images are sent.
+function linkLibrary(chars: ScriptCharacter[], lib: LibraryCharacter[]): ScriptCharacter[] {
+  return chars.map((c) => {
+    const hit = findByName(lib, c.name);
+    return hit ? { name: hit.name, look: hit.look || c.look, library_id: hit.id } : { ...c, library_id: null };
+  });
+}
 
 // Draft lives in localStorage, which does not exist during the static prerender: mount the editor client-side only.
 const noopSubscribe = () => () => {};
@@ -56,7 +68,9 @@ function ScriptEditor() {
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [accountId, setAccountId] = useState("auto");
   const [size, setSize] = useState("1280x720");
-  const [refs, setRefs] = useState<string[]>([]);
+  const [resendEvery, setResendEvery] = useState(0);
+  const [library, setLibrary] = useState<LibraryCharacter[]>([]);
+  const [savingChar, setSavingChar] = useState<number | null>(null);
   // Textareas keep the raw "Tên: câu" text so typing a colon is not reformatted mid-edit.
   const [dialogueText, setDialogueText] = useState<string[]>(() => draft.plan?.scenes.map(linesToText) ?? []);
 
@@ -65,14 +79,21 @@ function ScriptEditor() {
   }, [draft]);
   useEffect(() => {
     api.get<{ accounts: Account[] }>("/admin/accounts").then((d) => setAccounts(d.accounts)).catch(() => {});
+    api.get<LibraryCharacter[]>("/admin/characters").then(setLibrary).catch(() => {});
   }, []);
+  const libById = (id?: string | null) => library.find((c) => c.id === id);
 
   const plan = draft.plan;
   const setPlan = (p: ScriptPlan | null) => setDraft((d) => ({ ...d, plan: p }));
   const setScene = (i: number, patch: Partial<ScriptScene>) =>
     plan && setPlan({ ...plan, scenes: plan.scenes.map((s, k) => (k === i ? { ...s, ...patch } : s)) });
-  const setChar = (i: number, patch: Partial<ScriptCharacter>) =>
-    plan && setPlan({ ...plan, characters: plan.characters.map((c, k) => (k === i ? { ...c, ...patch } : c)) });
+  const setChar = (i: number, patch: Partial<ScriptCharacter>) => {
+    if (!plan) return;
+    // renaming re-links: a name that no longer matches the library must not keep someone else's images
+    if (patch.name !== undefined) patch = { ...patch, library_id: findByName(library, patch.name)?.id ?? null };
+    setPlan({ ...plan, characters: plan.characters.map((c, k) => (k === i ? { ...c, ...patch } : c)) });
+  };
+  const libraryImages = (plan?.characters ?? []).reduce((n, c) => n + (libById(c.library_id)?.images.length ?? 0), 0);
   function moveScene(i: number, d: number) {
     if (!plan) return;
     const j = i + d;
@@ -105,9 +126,11 @@ function ScriptEditor() {
     try {
       const count = parseInt(draft.sceneCount, 10);
       const p = await api.post<ScriptPlan>("/admin/script/split", { script: draft.script, scene_count: count > 0 ? count : null });
-      setPlan(p);
+      const characters = linkLibrary(p.characters, library);
+      setPlan({ ...p, characters });
       setDialogueText(p.scenes.map(linesToText));
-      toast.success(`Đã chia ${p.scenes.length} cảnh, ${p.characters.length} nhân vật`);
+      const linked = characters.filter((c) => c.library_id).length;
+      toast.success(`Đã chia ${p.scenes.length} cảnh, ${p.characters.length} nhân vật` + (linked ? ` (${linked} lấy từ thư viện)` : ""));
     } catch (err) {
       toast.error(err instanceof ApiError ? err.message : "Không chia được cảnh");
     } finally {
@@ -124,14 +147,15 @@ function ScriptEditor() {
     }
     setCreating(true);
     try {
-      await api.post<{ id: string }>("/admin/script/batch", {
+      const res = await api.post<{ id: string; dropped: string[] }>("/admin/script/batch", {
         characters: plan.characters.filter((c) => c.name.trim()),
         scenes,
         size,
         account_id: accountId === "auto" ? null : accountId,
-        reference_images: refs,
+        resend_every: resendEvery,
       });
       toast.success(`Đã tạo lô ${scenes.length} cảnh video, chạy lần lượt theo chuỗi`);
+      if (res.dropped.length) toast.warning(`Quá ${MAX_REFS} ảnh mẫu, không gửi ảnh của: ${res.dropped.join(", ")}`);
       router.push("/batch");
     } catch (err) {
       toast.error(err instanceof ApiError ? err.message : "Không tạo được lô");
@@ -168,19 +192,48 @@ function ScriptEditor() {
           <Card>
             <CardHeader><CardTitle className="text-base">Nhân vật ({plan.characters.length})</CardTitle></CardHeader>
             <CardContent className="space-y-2">
-              {plan.characters.map((c, i) => (
-                <div key={i} className="flex gap-2">
-                  <Input className="w-40" value={c.name} placeholder="Tên" onChange={(e) => setChar(i, { name: e.target.value })} />
-                  <Input className="flex-1" value={c.look} placeholder="Ngoại hình cố định: tuổi, tóc, râu, trang phục, màu"
-                    onChange={(e) => setChar(i, { look: e.target.value })} />
-                  <Button size="icon" variant="ghost" aria-label="Xóa nhân vật"
-                    onClick={() => setPlan({ ...plan, characters: plan.characters.filter((_, k) => k !== i) })}><X /></Button>
-                </div>
-              ))}
-              <Button size="sm" variant="outline" disabled={plan.characters.length >= 20}
-                onClick={() => setPlan({ ...plan, characters: [...plan.characters, { name: "", look: "" }] })}>
-                <Plus /> Thêm nhân vật
-              </Button>
+              {plan.characters.map((c, i) => {
+                const lib = libById(c.library_id);
+                return (
+                  <div key={i} className="flex flex-wrap items-center gap-2">
+                    <div className="flex w-[104px] gap-1">
+                      {lib?.image_urls.map((u) => (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img key={u} src={api.base + u} alt={c.name} className="h-12 w-12 rounded border border-border object-cover" />
+                      ))}
+                    </div>
+                    <Input className="w-40" value={c.name} placeholder="Tên" onChange={(e) => setChar(i, { name: e.target.value })} />
+                    <Input className="min-w-60 flex-1" value={c.look} placeholder="Ngoại hình cố định: tuổi, tóc, râu, trang phục, màu"
+                      onChange={(e) => setChar(i, { look: e.target.value })} />
+                    {lib ? (
+                      <Badge variant="secondary" title="Ảnh mẫu của nhân vật này sẽ được gửi kèm chuỗi">từ thư viện</Badge>
+                    ) : (
+                      <Button size="sm" variant="outline" disabled={!c.name.trim()} onClick={() => setSavingChar(i)}>Lưu vào thư viện</Button>
+                    )}
+                    <Button size="icon" variant="ghost" aria-label="Xóa nhân vật"
+                      onClick={() => setPlan({ ...plan, characters: plan.characters.filter((_, k) => k !== i) })}><X /></Button>
+                  </div>
+                );
+              })}
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" variant="outline" disabled={plan.characters.length >= 20}
+                  onClick={() => setPlan({ ...plan, characters: [...plan.characters, { name: "", look: "", library_id: null }] })}>
+                  <Plus /> Thêm nhân vật
+                </Button>
+                {library.some((l) => !plan.characters.some((c) => c.library_id === l.id)) && (
+                  <Select value="" onValueChange={(id) => {
+                    const l = libById(id as string);
+                    if (l) setPlan({ ...plan, characters: [...plan.characters, { name: l.name, look: l.look, library_id: l.id }] });
+                  }}>
+                    <SelectTrigger className="w-52" size="sm"><SelectValue placeholder="Lấy từ thư viện…" /></SelectTrigger>
+                    <SelectContent>
+                      {library.filter((l) => !plan.characters.some((c) => c.library_id === l.id)).map((l) => (
+                        <SelectItem key={l.id} value={l.id}>{l.name}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
+              </div>
             </CardContent>
           </Card>
 
@@ -238,29 +291,22 @@ function ScriptEditor() {
                   </Select>
                 </div>
               </div>
-              <div className="space-y-1">
-                <Label htmlFor="refs">Ảnh mẫu nhân vật (tùy chọn, tối đa {MAX_REFS}, gửi một lần ở đầu chuỗi)</Label>
-                <Input id="refs" type="file" accept="image/png,image/jpeg,image/webp" multiple disabled={refs.length >= MAX_REFS}
-                  onChange={async (e) => {
-                    const files = e.target.files;
-                    if (!files?.length) return;
-                    const urls = await filesToDataUrls(files);
-                    setRefs((r) => [...r, ...urls].slice(0, MAX_REFS));
-                    e.target.value = "";
-                  }} />
-                {refs.length > 0 && (
-                  <div className="flex flex-wrap gap-2">
-                    {refs.map((src, i) => (
-                      <div key={i} className="relative">
-                        {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img src={src} alt="" className="h-16 w-16 rounded border border-border object-cover" />
-                        <button type="button" aria-label="Bỏ ảnh" onClick={() => setRefs((r) => r.filter((_, k) => k !== i))}
-                          className="absolute -right-1.5 -top-1.5 h-4 w-4 rounded-full bg-destructive text-xs leading-none text-destructive-foreground">×</button>
-                      </div>
-                    ))}
-                  </div>
+              <div className="space-y-1 text-sm">
+                <p>
+                  Ảnh mẫu: {libraryImages ? `${Math.min(libraryImages, MAX_REFS)} ảnh từ thư viện nhân vật` : "không có (chưa nhân vật nào trong thư viện có ảnh)"}.
+                </p>
+                {libraryImages > MAX_REFS && (
+                  <p className="text-destructive">
+                    Có {libraryImages} ảnh nhưng một chuỗi chỉ gửi được {MAX_REFS}. Nhân vật xuất hiện ít cảnh nhất sẽ không có ảnh mẫu.
+                  </p>
                 )}
               </div>
+              <label className="flex items-center gap-2 text-sm">
+                Gửi lại ảnh mẫu mỗi
+                <Input type="number" min={0} max={100} className="h-7 w-16" value={resendEvery} disabled={!libraryImages}
+                  onChange={(e) => setResendEvery(Math.min(100, Math.max(0, parseInt(e.target.value, 10) || 0)))} />
+                cảnh (0 = chỉ gửi ở cảnh đầu; gửi lại giữ mặt tốt hơn ở phim dài nhưng cảnh đó tạo chậm hơn)
+              </label>
               <p className="text-xs text-muted-foreground">
                 Lô chạy chế độ chuỗi đồng bộ, lần lượt từng cảnh 10 giây. Lời thoại từng cảnh được lưu để Ghép phim tự điền phụ đề.
               </p>
@@ -271,6 +317,20 @@ function ScriptEditor() {
           </Card>
         </>
       )}
+      <Dialog open={savingChar !== null} onOpenChange={(o) => !o && setSavingChar(null)}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogTitle>Lưu nhân vật vào thư viện</DialogTitle>
+          {savingChar !== null && plan?.characters[savingChar] && (
+            <CharacterForm initial={plan.characters[savingChar]} onCancel={() => setSavingChar(null)}
+              onSaved={(c) => {
+                setLibrary((l) => [...l, c]);
+                const i = savingChar;
+                setSavingChar(null);
+                setPlan({ ...plan, characters: plan.characters.map((x, k) => (k === i ? { name: c.name, look: c.look, library_id: c.id } : x)) });
+              }} />
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

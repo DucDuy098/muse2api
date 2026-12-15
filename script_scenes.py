@@ -49,14 +49,62 @@ def parse_reply(text):
     return {'characters': characters[:MAX_CHARACTERS], 'scenes': scenes[:MAX_SCENES]}
 
 
-def scene_prompt(scene, characters):
+MAX_REFERENCES = 8
+
+
+def _key(name):
+    return ' '.join((name or '').split()).casefold()
+
+
+def canonical_names(scenes, characters):
+    """Rewrite scene character/speaker names to the profile spelling, ignoring case and spacing,
+    so 'phong ca' in a scene still gets Phong Ca's look and reference images."""
+    canon = {_key(c['name']): c['name'] for c in characters}
+    fix = lambda n: canon.get(_key(n), n)
+    return [{**s, 'characters': [fix(n) for n in s.get('characters', [])],
+             'dialogue': [{**d, 'speaker': fix(d['speaker']) if d.get('speaker') else ''} for d in s.get('dialogue', [])]}
+            for s in scenes]
+
+
+def _present(scene):
+    return list(dict.fromkeys(scene.get('characters', []) + [d['speaker'] for d in scene.get('dialogue', []) if d.get('speaker')]))
+
+
+def gather_references(characters, scenes, images_for):
+    """Pick reference images, most-seen characters first, up to 8.
+    Returns (images, {name: [1-based image numbers]}, names left without images)."""
+    count = {c['name']: 0 for c in characters}
+    for s in scenes:
+        for n in _present(s):
+            if n in count:
+                count[n] += 1
+    images, image_map, dropped = [], {}, []
+    for c in sorted(characters, key=lambda c: -count[c['name']]):  # sorted() is stable: ties keep script order
+        own = images_for(c)
+        if not own:
+            continue
+        if len(images) + len(own) > MAX_REFERENCES:
+            dropped.append(c['name'])
+            continue
+        image_map[c['name']] = list(range(len(images) + 1, len(images) + len(own) + 1))
+        images += own
+    return images, image_map, dropped
+
+
+def _label(name, image_map):
+    nums = (image_map or {}).get(name)
+    return f'{name} (giống ảnh mẫu {", ".join(map(str, nums))})' if nums else name
+
+
+def scene_prompt(scene, characters, image_map=None):
     looks = {c['name']: c.get('look', '') for c in characters}
-    present = list(dict.fromkeys(scene.get('characters', []) + [d['speaker'] for d in scene.get('dialogue', []) if d.get('speaker')]))
+    present = _present(scene)
     parts = [scene['visual']]
     if scene.get('camera'):
         parts.append('Góc máy: ' + scene['camera'])
     if present:
-        parts.append('Nhân vật trong cảnh:\n' + '\n'.join(f'- {n}: {looks[n]}' if looks.get(n) else f'- {n}' for n in present))
+        parts.append('Nhân vật trong cảnh:\n' + '\n'.join(
+            f'- {_label(n, image_map)}: {looks[n]}' if looks.get(n) else f'- {_label(n, image_map)}' for n in present))
     if scene.get('dialogue'):
         parts.append('Lời thoại (nhân vật nói thành tiếng, tiếng Việt, khớp khẩu hình):\n' + '\n'.join(
             (f'{d["speaker"]} nói: «{d["line"]}»' if d.get('speaker') else f'«{d["line"]}»') for d in scene['dialogue']))
@@ -66,11 +114,16 @@ def scene_prompt(scene, characters):
     return '\n\n'.join(parts)
 
 
-def continuity_notes(characters):
+def continuity_notes(characters, image_map=None):
     if not characters:
         return ''
-    return 'Hồ sơ nhân vật cố định, giữ đúng ngoại hình ở mọi cảnh:\n' + '\n'.join(
+    notes = 'Hồ sơ nhân vật cố định, giữ đúng ngoại hình ở mọi cảnh:\n' + '\n'.join(
         f'- {c["name"]}: {c.get("look", "")}' for c in characters)
+    if image_map:
+        notes += '\nẢnh mẫu theo thứ tự đã gửi: ' + '; '.join(
+            f'Ảnh mẫu {", ".join(map(str, nums))} là {name}' for name, nums in image_map.items()) + \
+            '. Giữ đúng khuôn mặt, kiểu tóc và trang phục như ảnh của từng nhân vật.'
+    return notes
 
 
 def dialogue_text(scene):
@@ -98,14 +151,14 @@ def install(g):
     class Character(BaseModel):
         name: str = Field(min_length=1, max_length=200)
         look: str = Field(default='', max_length=2000)
+        library_id: str | None = Field(default=None, max_length=100)
 
     class BatchRequest(BaseModel):
         characters: list[Character] = Field(default=[], max_length=MAX_CHARACTERS)
         scenes: list[Scene] = Field(min_length=1, max_length=MAX_SCENES)
         size: str = '1280x720'
         account_id: str | None = None
-        reference_images: list[str] = []
-        reference_roles: list[str] | None = None
+        resend_every: int = Field(default=0, ge=0, le=MAX_SCENES)
 
     app, member = g['app'], g['webauth'].require_role('member')
 
@@ -122,12 +175,22 @@ def install(g):
     @app.post('/admin/script/batch')
     def make_batch(req: BatchRequest, _=Depends(member)):
         chars = [c.model_dump() for c in req.characters]
-        scenes = [s.model_dump() for s in req.scenes]
-        return g['create_batch']({
-            'prompts': [scene_prompt(s, chars) for s in scenes],
+        scenes = canonical_names([s.model_dump() for s in req.scenes], chars)
+        lib = g.get('character_library')
+
+        def images_for(c):
+            # unknown or deleted library ids just mean "no images", not an error
+            if not lib or not c.get('library_id') or c['library_id'] not in lib.items:
+                return []
+            return lib.images_data(c['library_id'])
+
+        images, image_map, dropped = gather_references(chars, scenes, images_for)
+        res = g['create_batch']({
+            'prompts': [scene_prompt(s, chars, image_map) for s in scenes],
             'dialogues': [dialogue_text(s) for s in scenes],
-            'continuity_notes': continuity_notes(chars),
+            'continuity_notes': continuity_notes(chars, image_map),
             'kind': 'video', 'size': req.size, 'duration': 10, 'concurrency': 1,
             'generation_mode': 'coherent', 'prompt_language': 'vi', 'account_id': req.account_id,
-            'reference_images': req.reference_images,
-            'reference_roles': req.reference_roles or ['character'] * len(req.reference_images)})
+            'reference_images': images, 'reference_roles': ['character'] * len(images),
+            'resend_every': req.resend_every if images else 0})
+        return {**res, 'dropped': dropped}

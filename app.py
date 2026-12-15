@@ -483,6 +483,8 @@ class VideoRequest(BaseModel):
     reference_image: str | None = None
     reference_images: list[str] | None = Field(default=None, max_length=8)
     reference_roles: list[str] | None = Field(default=None, max_length=8)
+    # coherent only: attach the reference set again on this scene to limit identity drift in long chains
+    resend_references: bool = False
 
 
 def prepare_references(req, images):
@@ -863,10 +865,12 @@ def _pos(v) -> bool:
 def _run_generation(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | list[str] | None = None,
-    on_acquired=None, generation_mode="independent", sequence_id=None, continuity_notes="", on_account=None) -> tuple[dict, str | None]:
+    on_acquired=None, generation_mode="independent", sequence_id=None, continuity_notes="", on_account=None,
+                    resend_references=False) -> tuple[dict, str | None]:
     if generation_mode == "coherent":
         if not sequence_id: raise MuseGenerationError("Chuỗi đồng bộ cần sequence_id")
-        return coherent_generate(sequence_id, prompt, kind, timeout, reference_image, on_progress, on_acquired, account_id, on_account)
+        return coherent_generate(sequence_id, prompt, kind, timeout, reference_image, on_progress, on_acquired, account_id, on_account,
+                                 resend=resend_references)
     # Browser ownership covers account selection, retry and cleanup, not just generate().
     deadline = time.monotonic() + max(1, timeout)
     if not GEN_LOCK.acquire(timeout=max(1, timeout)):
@@ -1233,7 +1237,8 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
             def prog_cb(p):
                 _task_update(task["id"], progress=p)
             res, acc_id = _run_generation(prompt, "video", timeout, account_id=req.account_id, on_account=lambda aid: _task_update(task["id"], account=aid), on_progress=prog_cb,
-                                          reference_image=ref_img, on_acquired=_on_acquired, generation_mode=req.generation_mode, sequence_id=req.sequence_id)
+                                          reference_image=ref_img, on_acquired=_on_acquired, generation_mode=req.generation_mode, sequence_id=req.sequence_id,
+                                          resend_references=req.resend_references)
             vurl = media_url(res["filename"])
             _task_update(task["id"], status="completed", progress=100, account=acc_id,
                               elapsed=round(time.time() - timing["t0"], 1),
@@ -2594,6 +2599,9 @@ _install_studio_chat(globals())
 
 from generation_sequence import install as _install_generation_sequence
 _install_generation_sequence(globals())
+
+from characters import install as _install_characters
+_install_characters(globals())
 
 from script_scenes import install as _install_script_scenes
 _install_script_scenes(globals())

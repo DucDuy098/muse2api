@@ -16,7 +16,7 @@ def install(g):
     lock = threading.Lock()
     busy = set()
 
-    def generate(sid, prompt, kind, timeout, refs, progress, acquired_callback, account_id=None, on_account=None):
+    def generate(sid, prompt, kind, timeout, refs, progress, acquired_callback, account_id=None, on_account=None, resend=False):
         with lock:
             if sid in busy: raise g['MuseGenerationError']('Chuỗi đang tạo một cảnh; chờ hoàn tất rồi gửi cảnh tiếp theo')
             busy.add(sid); state = dict(sequences.get(sid, {}))
@@ -51,7 +51,7 @@ def install(g):
             index = int(state.get('completed_scenes',0))+1
             result = engine.generate(acc['cookies'], prompt, expect=kind,
                         timeout=max(1,int(deadline-time.monotonic())), expires=acc.get('cookies_exp'), account_id=acc['id'],
-                        on_progress=progress, reference_image=None if refs_sent else refs, thread_url=state.get('thread_url'), on_sent=sent)
+                        on_progress=progress, reference_image=None if refs_sent and not resend else refs, thread_url=state.get('thread_url'), on_sent=sent)
             from account_media import index_result
             index_result(g['CFG'].media_dir,result,acc['id'])
             completed = True

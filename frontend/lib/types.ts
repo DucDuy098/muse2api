@@ -66,7 +66,8 @@ export interface MediaItem {
 
 export interface ScriptLine { speaker: string; line: string }
 export interface ScriptScene { visual: string; characters: string[]; dialogue: ScriptLine[]; camera: string }
-export interface ScriptCharacter { name: string; look: string }
+export interface ScriptCharacter { name: string; look: string; library_id?: string | null }
+export interface LibraryCharacter { id: string; name: string; look: string; images: string[]; image_urls: string[] }
 export interface ScriptPlan { characters: ScriptCharacter[]; scenes: ScriptScene[] }
 
 export interface FilmJob {

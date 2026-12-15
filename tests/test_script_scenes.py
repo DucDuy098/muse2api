@@ -57,6 +57,25 @@ def test_scene_prompt_no_dialogue():
     assert 'Không có lời thoại' in scene_prompt(REPLY['scenes'][1], CHARS)
 
 
+def test_gather_references_prefers_frequent_characters_and_caps_at_8():
+    from script_scenes import gather_references
+    chars = [{'name': n} for n in 'ABCDE']
+    scenes = [{'characters': ['E'], 'dialogue': []}] * 3 + [{'characters': ['A', 'B'], 'dialogue': [{'speaker': 'C', 'line': 'x'}]}]
+    imgs = {'A': ['a1', 'a2'], 'B': ['b1', 'b2'], 'C': ['c1', 'c2'], 'D': ['d1', 'd2'], 'E': ['e1', 'e2']}
+    images, image_map, dropped = gather_references(chars, scenes, lambda c: imgs[c['name']])
+    assert images == ['e1', 'e2', 'a1', 'a2', 'b1', 'b2', 'c1', 'c2']
+    assert image_map == {'E': [1, 2], 'A': [3, 4], 'B': [5, 6], 'C': [7, 8]}
+    assert dropped == ['D']
+    assert gather_references(chars, scenes, lambda c: []) == ([], {}, [])
+
+
+def test_image_labels_in_notes_and_scene_prompt():
+    image_map = {'Phong Ca': [1, 2]}
+    assert 'Phong Ca (giống ảnh mẫu 1, 2): thanh niên 20 tuổi' in scene_prompt(REPLY['scenes'][1], CHARS, image_map)
+    notes = continuity_notes(CHARS, image_map)
+    assert 'Ảnh mẫu 1, 2 là Phong Ca' in notes and 'Hắc Hổ: tướng' in notes
+
+
 def test_continuity_and_dialogue_text():
     notes = continuity_notes(CHARS)
     assert 'Phong Ca: thanh niên 20 tuổi' in notes and 'Hắc Hổ: tướng 45 tuổi' in notes

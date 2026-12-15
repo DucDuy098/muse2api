@@ -14,7 +14,7 @@ SCENES = [{'visual': 'Phong Ca rút kiếm', 'characters': ['Phong Ca'],
 CHARS = [{'name': 'Phong Ca', 'look': 'áo xanh lam'}]
 
 
-def make_client(reply=None):
+def make_client(reply=None, library=None):
     app, calls = FastAPI(), {}
 
     async def chat(req, _=None):
@@ -28,6 +28,8 @@ def make_client(reply=None):
     g = {'app': app, 'webauth': SimpleNamespace(require_role=lambda r: (lambda: {'role': 'owner'})),
          'chat_completions': chat, 'ChatRequest': lambda prompt: SimpleNamespace(prompt=prompt),
          'create_batch': create_batch}
+    if library is not None:
+        g['character_library'] = library
     script_scenes.install(g)
     return TestClient(app), calls
 
@@ -48,13 +50,36 @@ def test_split_bad_reply_502():
 
 def test_batch_builds_coherent_video_batch():
     c, calls = make_client()
-    r = c.post('/admin/script/batch', json={'characters': CHARS, 'scenes': SCENES, 'reference_images': []})
-    assert r.json() == {'id': 'batch_x'}
+    r = c.post('/admin/script/batch', json={'characters': CHARS, 'scenes': SCENES})
+    assert r.json() == {'id': 'batch_x', 'dropped': []}
     d = calls['batch']
     assert d['generation_mode'] == 'coherent' and d['kind'] == 'video' and d['concurrency'] == 1
     assert len(d['prompts']) == 2 and 'Phong Ca nói: «Gấp đôi là cướp.»' in d['prompts'][0]
     assert d['dialogues'] == ['Gấp đôi là cướp.', '']
     assert 'Phong Ca: áo xanh lam' in d['continuity_notes']
+
+
+def test_batch_uses_library_images_and_resend(tmp_path):
+    from characters import Library
+    from test_characters import PNG, JPG
+    lib = Library(tmp_path)
+    pc = lib.create('Phong Ca', 'áo xanh lam', [PNG, JPG])
+    c, calls = make_client(library=lib)
+    chars = [{'name': 'Phong Ca', 'look': 'áo xanh lam', 'library_id': pc['id']}, {'name': 'Lạ', 'look': '', 'library_id': 'char_000000000000'}]
+    r = c.post('/admin/script/batch', json={'characters': chars, 'scenes': SCENES, 'resend_every': 2})
+    assert r.status_code == 200
+    d = calls['batch']
+    assert d['reference_images'] == [PNG, JPG] and d['reference_roles'] == ['character', 'character']
+    assert 'Phong Ca (giống ảnh mẫu 1, 2)' in d['prompts'][0] and 'Ảnh mẫu 1, 2 là Phong Ca' in d['continuity_notes']
+    assert d['resend_every'] == 2
+
+
+def test_batch_matches_scene_names_case_insensitively():
+    c, calls = make_client()
+    scenes = [{'visual': 'Đối mặt', 'characters': ['phong  ca'], 'dialogue': [{'speaker': 'PHONG CA', 'line': 'Đi!'}], 'camera': ''}]
+    c.post('/admin/script/batch', json={'characters': CHARS, 'scenes': scenes})
+    p = calls['batch']['prompts'][0]
+    assert '- Phong Ca: áo xanh lam' in p and 'Phong Ca nói: «Đi!»' in p
 
 
 @pytest.fixture
@@ -72,6 +97,15 @@ def test_batch_dialogues_length_mismatch(batch_g):
     with pytest.raises(HTTPException) as e:
         batch_g['create_batch']({'prompts': ['a', 'b'], 'dialogues': ['x'], 'kind': 'video'})
     assert e.value.status_code == 400
+
+
+def test_batch_marks_resend_every_n(batch_g, monkeypatch):
+    import batch_addon
+    monkeypatch.setattr(batch_addon.threading, 'Thread', lambda **kw: SimpleNamespace(start=lambda: None))
+    bid = batch_g['create_batch']({'prompts': list('abcde'), 'kind': 'video', 'generation_mode': 'coherent',
+                                   'size': '1280x720', 'resend_every': 2})['id']
+    saved = json.loads((__import__('pathlib').Path(batch_g['CFG'].data_dir) / 'batches.json').read_text('utf-8'))
+    assert [bool(i.get('resend_refs')) for i in saved[bid]['items']] == [False, False, True, False, True]
 
 
 def test_batch_stores_dialogue_for_task(batch_g, monkeypatch):
