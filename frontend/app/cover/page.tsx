@@ -11,18 +11,19 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { ComparePlayer } from "@/components/compare-player";
 import { MotionReport, type MotionTrack } from "@/components/motion-report";
+import { AutofixPanel, ScoreView, type Autofix, type TakeScore } from "@/components/autofix-panel";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 
 interface Task { task_id: string; status: string; progress?: number | null; error?: string | null; url?: string | null; filename?: string | null }
 interface ClipCheck { ok: boolean; issues: string[]; duration: number; start_match: number | null }
-interface Attempt extends Task { prompt: string; at: number; frame?: "source" | "clean" | "chain"; check?: ClipCheck; track?: MotionTrack }
+interface Attempt extends Task { prompt: string; at: number; frame?: "source" | "clean" | "chain"; check?: ClipCheck; track?: MotionTrack; score?: TakeScore }
 interface Segment {
   start: number; end: number; continues: boolean; tier: "micro" | "strong"; tier_guess: string; motion: number;
   frame_t: number; notes: string; prompt: string; image_prompt: string; warnings: string; vague: string[];
   attempts: Attempt[]; clean: (Task & { cast?: string[] }) | null; use_clean: boolean; chosen?: string | null;
-  chain?: boolean; waiting_chain?: boolean; chain_error?: string | null;
+  chain?: boolean; waiting_chain?: boolean; chain_error?: string | null; autofix?: Autofix | null;
 }
 interface Project {
   id: string; name: string; source: string; motion: number; cuts: number[];
@@ -77,7 +78,8 @@ export default function CoverPage() {
 
   // Poll while Muse tasks or the assembly are still running.
   const running = !!p && (p.assembly?.status === "running" ||
-    p.segments.some((s) => s.waiting_chain || s.attempts.some((a) => live(a.status) || a.track?.status === "running") || live(s.clean?.status)));
+    p.segments.some((s) => s.waiting_chain || s.attempts.some((a) => live(a.status) || a.track?.status === "running" || a.score?.status === "running")
+      || s.autofix?.status === "running" || live(s.clean?.status)));
   useEffect(() => {
     if (!running || !p) return;
     const t = setInterval(() => open(p.id), 4000);
@@ -408,8 +410,8 @@ export default function CoverPage() {
                       last.status === "failed" ? `lỗi — ${last.error}` : last.status === "missing" ? "không còn trong Tác vụ" : `đang tạo ${last.progress ?? 0}%`}</span>}
                     {done.length > 1 && (
                       <Select value={shown?.task_id ?? ""} onValueChange={(v) => v && patch(i, { chosen: v })}>
-                        <SelectTrigger className="w-44"><SelectValue placeholder="Chọn bản dùng">{shown ? `Bản lần ${s.attempts.indexOf(shown) + 1}` : undefined}</SelectValue></SelectTrigger>
-                        <SelectContent>{done.map((a) => <SelectItem key={a.task_id} value={a.task_id}>Bản lần {s.attempts.indexOf(a) + 1}</SelectItem>)}</SelectContent>
+                        <SelectTrigger className="w-44"><SelectValue placeholder="Chọn bản dùng">{shown ? `Bản lần ${s.attempts.indexOf(shown) + 1}${shown.score?.score !== undefined ? ` · ${shown.score.score}đ` : ""}` : undefined}</SelectValue></SelectTrigger>
+                        <SelectContent>{done.map((a) => <SelectItem key={a.task_id} value={a.task_id}>Bản lần {s.attempts.indexOf(a) + 1}{a.score?.score !== undefined ? ` · ${a.score.score}đ` : ""}</SelectItem>)}</SelectContent>
                       </Select>
                     )}
                   </div>
@@ -426,6 +428,11 @@ export default function CoverPage() {
                               "Đang phân tích chuyển động")}>
                             {shown.track?.status === "running" ? "Đang phân tích…" : shown.track ? "Phân tích lại chuyển động" : "Phân tích chuyển động"}
                           </Button>
+                          <Button size="sm" variant="outline" disabled={!!busy || shown.score?.status === "running" || s.autofix?.status === "running"}
+                            onClick={() => act(`score${i}`, () => api.post<Project>(`/admin/cover/${p.id}/segments/${i}/score`, { task_id: shown.task_id }),
+                              "Đang chấm điểm bản này")}>
+                            {shown.score?.status === "done" ? "Chấm lại" : "Chấm điểm"}
+                          </Button>
                         </div>
                         {shown.check ? (
                           <div className={`text-sm ${shown.check.ok ? "text-muted-foreground" : "text-amber-600"}`}>
@@ -433,6 +440,7 @@ export default function CoverPage() {
                             {shown.check.start_match !== null && ` · giống khung đầu ${shown.check.start_match.toFixed(2)}`}
                           </div>
                         ) : <div className="text-sm text-muted-foreground">Đang kiểm tra kỹ thuật…</div>}
+                        {shown.score && <ScoreView s={shown.score} />}
                         <Label>Chưa giống gốc? Mô tả lỗi để Muse so khung gốc với khung đã tạo và chỉ sửa phần lệch</Label>
                         <Textarea rows={3} value={issues[i] ?? ""} onChange={(e) => setIssues((x) => ({ ...x, [i]: e.target.value }))}
                           placeholder="VD: giây 4 máy tự zoom vào / tay phải thừa ngón / mặt đổi khi quay người / da như nhựa" />
@@ -442,6 +450,12 @@ export default function CoverPage() {
                         </Button>
                       </div>
                     </div>
+                  )}
+                  {s.prompt.trim() && (
+                    <AutofixPanel key={`af-${p.id}-${i}`} af={s.autofix} busy={!!busy} maxAttempts={p.limits.max_attempts}
+                      onStart={(o) => act(`af${i}`, () => api.post<Project>(`/admin/cover/${p.id}/segments/${i}/autofix`,
+                        { ...o, lang, account_id: accountId === "auto" ? null : accountId }), "Đã bắt đầu vòng tự sửa")}
+                      onStop={() => act(`afstop${i}`, () => api.post<Project>(`/admin/cover/${p.id}/segments/${i}/autofix/stop`))} />
                   )}
                   {shown?.track && <MotionReport track={shown.track} />}
                   {shown?.url && compare === i && (

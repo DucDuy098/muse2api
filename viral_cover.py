@@ -392,17 +392,89 @@ Trả lời đúng 2 phần:
 (đã sửa câu nào, vì sao; tiếng Việt, ngắn)"""
 
 
+def judge_prompt(project, i, cast=None):
+    seg = project['segments'][i]
+    return f"""Bạn là người duyệt chất lượng video cover. CHỈ trả lời bằng văn bản. KHÔNG tạo ảnh hay video.
+Ảnh 1: bảng khung hình video GỐC của đoạn {i + 1} (2 khung/giây, trái→phải, trên→dưới, {seg['end'] - seg['start']:.2f} giây).
+Ảnh 2: bảng khung hình video ĐÃ TẠO, cùng cách xếp và cùng mốc giây.
+{cast_block(cast)}
+Chấm từng tiêu chí từ 0 đến 10 (10 = không thể tốt hơn), khắt khe như người duyệt quảng cáo:
+- nhan_dang: người/sản phẩm trong video đã tạo đúng ảnh mẫu thay thế (nếu có), nhất quán suốt đoạn, không đổi mặt
+- chuyen_dong: động tác, nhịp, hướng máy khớp video gốc theo từng mốc giây
+- bo_cuc: khung hình, cỡ cảnh, vị trí chủ thể khớp video gốc
+- loi_hinh: không méo tay/ngón, không méo mặt, không vật thể tan chảy, không chữ/watermark lạ (10 = không lỗi)
+- tong: đánh giá chung, có dùng được để đăng không
+Sau đó liệt kê lỗi CỤ THỂ, sửa được bằng prompt, mỗi dòng một lỗi kèm mốc giây (ví dụ "2.5s: tay phải thừa ngón"). Không khen.
+
+Trả lời đúng 2 phần:
+===SCORES===
+nhan_dang: x/10
+chuyen_dong: x/10
+bo_cuc: x/10
+loi_hinh: x/10
+tong: x/10
+===ISSUES===
+- ..."""
+
+
+JUDGE_KEYS = ('nhan_dang', 'chuyen_dong', 'bo_cuc', 'loi_hinh', 'tong')
+
+
+def parse_judge(text):
+    """Muse's review -> {'scores': {key: 0..10}, 'issues': [str]}; raises ValueError without an overall score."""
+    parts = parse_sections(text, ('SCORES', 'ISSUES'))
+    scores = {}
+    for k in JUDGE_KEYS:
+        m = re.search(rf'{k}\s*[:=]\s*(\d+(?:[.,]\d+)?)', parts['scores'], re.I)
+        if m:
+            scores[k] = max(0.0, min(10.0, float(m.group(1).replace(',', '.'))))
+    if 'tong' not in scores:
+        raise ValueError('Muse không trả điểm tổng')
+    issues = [x.strip(' -*•\t') for x in parts['issues'].splitlines() if x.strip(' -*•\t')]
+    return {'scores': scores, 'issues': issues[:12]}
+
+
+# ponytail: penalties picked by hand so one serious defect drops a take below the default 75 target; tune on real takes
+CHECK_PENALTY = (('ngắn hơn', 25), ('sai tỉ lệ', 25), ('độ phân giải', 10), ('có ', 20), ('đứng hình', 20), ('khung đầu lệch', 15))
+TRACK_PENALTY = (('mất mặt', 15), ('thừa người', 20), ('không thấy người', 15), ('máy tự di chuyển', 10), ('số bàn tay', 5),
+                 ('bản tạo chuyển động nhiều', 15), ('bản tạo gần như đứng yên', 15), ('người lệch vị trí', 10))
+
+
+def score_take(check=None, track=None, judge=None):
+    """0–100 score of a take with the reasons. Machine checks start from 100 and lose points per defect;
+    Muse's overall mark (0–10), when present, weighs half."""
+    parts = []
+    for issue in (check or {}).get('issues', []):
+        pen = next((p for k, p in CHECK_PENALTY if issue.startswith(k)), 10)
+        parts.append((issue, -pen))
+    if track and track.get('status') == 'done':
+        s = track['summary']
+        if s.get('motion_corr') is not None and s['motion_corr'] < 0.6:
+            parts.append((f'nhịp chuyển động tương quan {s["motion_corr"]:.2f}', -round((0.6 - s['motion_corr']) * 40)))
+        if s.get('pose_mean') is not None and s['pose_mean'] > 0.35:
+            parts.append((f'tư thế lệch {s["pose_mean"]:.2f} vai', -min(30, round((s['pose_mean'] - 0.35) * 60))))
+        for issue in track.get('issues', []):
+            pen = next((p for k, p in TRACK_PENALTY if issue.startswith(k)), 0)
+            if pen:
+                parts.append((issue, -pen))
+    auto = max(0, 100 + sum(d for _, d in parts))
+    overall = (judge or {}).get('scores', {}).get('tong')
+    score = round(0.5 * auto + 5 * overall) if overall is not None else auto
+    return {'score': score, 'auto': auto, 'judge': overall, 'parts': [{'label': l, 'delta': d} for l, d in parts]}
+
+
 def parse_sections(text, keys=('VIDEO', 'IMAGE', 'NOTES')):
     text = (text or '').strip()
     parts = re.split(r'^\s*=+\s*([A-Z]+)\s*=+\s*$', text, flags=re.M)
     out = {k.lower(): '' for k in keys}
+    main = keys[0].lower()  # the first section is the one that must be there
     if len(parts) == 1:
-        out['video'] = text  # no separators: Muse wrote only the prompt
+        out[main] = text  # no separators: Muse wrote only that section
     for name, body in zip(parts[1::2], parts[2::2]):
         if name in keys:
             out[name.lower()] = body.strip().strip('`').strip()
-    if not out['video']:
-        raise ValueError('Muse không trả về prompt video. Bấm viết lại.')
+    if not out[main]:
+        raise ValueError('Muse không trả về prompt video. Bấm viết lại.' if main == 'video' else f'Muse không trả về phần {keys[0]}')
     return out
 
 
@@ -703,6 +775,19 @@ def install(g):
     class AssembleRequest(BaseModel):
         keep_audio: bool = False
 
+    class ScoreRequest(BaseModel):
+        task_id: str | None = Field(default=None, max_length=100)
+        judge: bool = True  # ask Muse to review the frames (a chat, not a generation)
+        track: bool = True  # MediaPipe motion comparison (CPU seconds)
+
+    class AutofixRequest(BaseModel):
+        target: int = Field(default=75, ge=1, le=100)
+        rounds: int = Field(default=3, ge=1, le=10)  # new takes at most; project limits still apply
+        judge: bool = True
+        track: bool = True
+        lang: str = Field(default='vi', pattern='^(vi|en)$')
+        account_id: str | None = Field(default=None, max_length=100)
+
     class TrackRequest(BaseModel):
         task_id: str | None = Field(default=None, max_length=100)  # default: the take used when assembling
 
@@ -772,39 +857,220 @@ def install(g):
 
     track_lock = threading.Lock()  # ponytail: MediaPipe is CPU-heavy, one analysis at a time
 
-    def set_track(pid, i, tid, value):
+    def motion_of(pid, i, filename, ff):
+        """Motion comparison of a take against its (cached) source segment."""
+        import motion_track as mt
+        with track_lock:
+            p = load(pid)
+            seg = p['segments'][i]
+            length = round(seg['end'] - seg['start'], 3)
+            models = Path(CFG.data_dir) / 'models'
+            # the source of a segment never changes: track it once
+            cache = pdir(pid) / f'track_src_{i}.json'
+            src = json.loads(cache.read_text('utf-8')) if cache.is_file() else None
+            if not src or src.get('span') != [seg['start'], seg['end']]:
+                src = {**mt.track(ff, pdir(pid) / p['source'], seg['start'], length, models), 'span': [seg['start'], seg['end']]}
+                cache.write_text(json.dumps(src), encoding='utf-8')
+            return mt.compare(src, mt.track(ff, Path(CFG.media_dir) / filename, 0, length, models))
+
+    def have_tracking():
+        try:
+            import cv2, mediapipe  # noqa: F401
+            return True
+        except ImportError:
+            return False
+
+    def set_field(pid, i, tid, key, value):
         with lock:
             p = load(pid)
             for a in p['segments'][i]['attempts']:
                 if a['task_id'] == tid:
-                    a['track'] = value
+                    a[key] = value
             save(p)
 
-    def track_worker(pid, i, tid, filename, ff):
-        import motion_track as mt
+    def score_core(pid, i, tid, filename, ff, judge=True, motion=True):
+        """Technical check + motion comparison + (optionally) Muse's review -> stored 0–100 score with reasons."""
+        check_takes(pid)
+        a = next(x for x in load(pid)['segments'][i]['attempts'] if x['task_id'] == tid)
+        track = a.get('track') if (a.get('track') or {}).get('status') == 'done' else None
+        if track is None and motion and have_tracking():
+            try:
+                track = {'status': 'done', 'at': int(time.time()), **motion_of(pid, i, filename, ff)}
+                set_field(pid, i, tid, 'track', track)
+            except Exception as exc:  # tracking is optional evidence; the score still stands without it
+                track = None
+                set_field(pid, i, tid, 'track', {'status': 'error', 'error': str(exc) or type(exc).__name__})
+        review = None
+        if judge:
+            p = load(pid)
+            seg = p['segments'][i]
+            out = pdir(pid) / f'gen_sheet_{i}.jpg'
+            segment_sheet(ff, Path(CFG.media_dir) / filename, out, 0, seg['end'] - seg['start'])
+            refs, lines = cast_refs(p)
+            reply = asyncio.run(vision_chat(judge_prompt(p, i, lines), [data_url(pdir(pid) / f'sheet_{i}.jpg'), data_url(out)]
+                                            + [r for r, _ in refs]))
+            review = parse_judge(reply)
+        a = next(x for x in load(pid)['segments'][i]['attempts'] if x['task_id'] == tid)
+        res = score_take(a.get('check'), track, review)
+        res['issues'] = [x['label'] for x in res['parts']] + (review['issues'] if review else [])
+        res['review'] = review
+        set_field(pid, i, tid, 'score', {'status': 'done', 'at': int(time.time()), **res})
+        return res
+
+    def score_worker(pid, i, tid, filename, ff, judge, motion):
         try:
-            with track_lock:
+            score_core(pid, i, tid, filename, ff, judge, motion)
+        except Exception as exc:
+            set_field(pid, i, tid, 'score', {'status': 'error', 'error': getattr(exc, 'detail', None) or str(exc) or type(exc).__name__})
+
+    @app.post('/admin/cover/{pid}/segments/{i}/score')
+    def score_endpoint(pid: str, i: int, req: ScoreRequest, _=Depends(member)):
+        """Score one take in the background (default: the take used when assembling)."""
+        ff = need_ff()
+        with lock:
+            p = load(pid)
+            seg = seg_of(p, i)
+            t = task_view(req.task_id) if req.task_id else take(seg)
+            a = next((x for x in seg['attempts'] if t and x['task_id'] == t['task_id']), None)
+            if not a or t['status'] != 'completed' or not t['filename']:
+                raise HTTPException(400, f'Đoạn {i + 1} chưa có bản tạo xong để chấm')
+            if (a.get('score') or {}).get('status') == 'running':
+                raise HTTPException(409, 'Đang chấm bản này, chờ xong')
+            a['score'] = {'status': 'running'}
+            save(p)
+        threading.Thread(target=score_worker, args=(pid, i, a['task_id'], t['filename'], ff, req.judge, req.track), daemon=True).start()
+        return view(load(pid))
+
+    def autofix_worker(pid, i, req, ff):
+        """Generate → score → (below target) Muse rewrites the prompt from the found issues → generate again,
+        at most `rounds` new takes, within the project's take and generation limits. Keeps the best take."""
+        def upd(**kw):
+            with lock:
+                p = load(pid)
+                p['segments'][i]['autofix'].update(kw)
+                save(p)
+
+        def log(entry):
+            with lock:
+                p = load(pid)
+                p['segments'][i]['autofix']['log'].append(entry)
+                save(p)
+
+        def stopping():
+            return load(pid)['segments'][i]['autofix'].get('stop')
+
+        def fix(res):
+            upd(step='Muse đang sửa prompt theo lỗi')
+            asyncio.run(revise_core(pid, i, '\n'.join(f'- {x}' for x in res['issues']) or 'điểm thấp; tự so sánh hai bảng', req.lang))
+
+        wait = getattr(CFG, 'video_timeout', 1800) + 600
+        reason = None
+        try:
+            t = take(load(pid)['segments'][i])
+            if t:  # start from what the segment already has
+                a = next(x for x in load(pid)['segments'][i]['attempts'] if x['task_id'] == t['task_id'])
+                done = (a.get('score') or {}).get('status') == 'done'
+                upd(step='Đang chấm bản hiện có')
+                res = a['score'] if done else score_core(pid, i, t['task_id'], t['filename'], ff, req.judge, req.track)
+                log({'round': 0, 'task_id': t['task_id'], 'score': res['score']})
+                if res['score'] >= req.target:
+                    reason = f'Bản hiện có đạt {res["score"]} điểm (mục tiêu {req.target})'
+                else:
+                    fix(res)
+            for r in range(1, req.rounds + 1):
+                if reason:
+                    break
+                if stopping():
+                    reason = 'Đã dừng theo yêu cầu'
+                    break
                 p = load(pid)
                 seg = p['segments'][i]
-                length = round(seg['end'] - seg['start'], 3)
-                models = Path(CFG.data_dir) / 'models'
-                # the source of a segment never changes: track it once
-                cache = pdir(pid) / f'track_src_{i}.json'
-                src = json.loads(cache.read_text('utf-8')) if cache.is_file() else None
-                if not src or src.get('span') != [seg['start'], seg['end']]:
-                    src = {**mt.track(ff, pdir(pid) / p['source'], seg['start'], length, models), 'span': [seg['start'], seg['end']]}
-                    cache.write_text(json.dumps(src), encoding='utf-8')
-                res = mt.compare(src, mt.track(ff, Path(CFG.media_dir) / filename, 0, length, models))
-            set_track(pid, i, tid, {'status': 'done', 'at': int(time.time()), **res})
+                cap = limits(p)['max_attempts']
+                if len(seg['attempts']) >= cap:
+                    reason = f'Đã chạm giới hạn {cap} lần tạo cho đoạn này'
+                    break
+                try:
+                    spend(p, 1)
+                except HTTPException as exc:
+                    reason = exc.detail
+                    break
+                upd(round=r, step='Đang tạo video')
+                frame, kind = start_frame(p, i, ff)
+                asyncio.run(submit(pid, i, seg['prompt'], frame, kind, req.lang, req.account_id))
+                tid = load(pid)['segments'][i]['attempts'][-1]['task_id']
+                end = time.time() + wait
+                while True:
+                    t = task_view(tid)
+                    if t['status'] in ('completed', 'failed', 'missing') or time.time() > end:
+                        break
+                    time.sleep(3)
+                if t['status'] != 'completed' or not t['filename']:
+                    log({'round': r, 'task_id': tid, 'score': None, 'error': t.get('error') or t['status']})
+                    continue
+                upd(step='Đang chấm điểm')
+                res = score_core(pid, i, tid, t['filename'], ff, req.judge, req.track)
+                log({'round': r, 'task_id': tid, 'score': res['score']})
+                if res['score'] >= req.target:
+                    reason = f'Đạt {res["score"]} điểm ở vòng {r} (mục tiêu {req.target})'
+                elif r < req.rounds and not stopping():
+                    fix(res)
+            reason = reason or f'Hết {req.rounds} vòng, chưa đạt mục tiêu {req.target}'
+            status = 'done'
         except Exception as exc:
-            set_track(pid, i, tid, {'status': 'error', 'error': str(exc) or type(exc).__name__})
+            reason = getattr(exc, 'detail', None) or str(exc) or type(exc).__name__
+            status = 'error'
+        # keep the best scored take for assembling
+        with lock:
+            p = load(pid)
+            seg = p['segments'][i]
+            scored = [a for a in seg['attempts'] if (a.get('score') or {}).get('status') == 'done']
+            best = max(scored, key=lambda a: a['score']['score'], default=None)
+            if best:
+                seg['chosen'] = best['task_id']
+            seg['autofix'].update(status=status, step=None, message=reason, stop=False,
+                                  best=best['score']['score'] if best else None)
+            save(p)
+
+    @app.post('/admin/cover/{pid}/segments/{i}/autofix')
+    def autofix(pid: str, i: int, req: AutofixRequest, _=Depends(member)):
+        ff = need_ff()
+        with lock:
+            p = load(pid)
+            seg = seg_of(p, i)
+            if not seg.get('prompt', '').strip():
+                raise HTTPException(400, f'Đoạn {i + 1} chưa có prompt')
+            if (seg.get('autofix') or {}).get('status') == 'running':
+                raise HTTPException(409, 'Vòng tự sửa của đoạn này đang chạy')
+            if seg.get('waiting_chain') or (latest(seg) or {}).get('status') in ('queued', 'processing'):
+                raise HTTPException(409, f'Đoạn {i + 1} đang tạo, chờ xong')
+            seg['autofix'] = {'status': 'running', 'round': 0, 'rounds': req.rounds, 'target': req.target, 'judge': req.judge,
+                              'step': 'Bắt đầu', 'log': [], 'started': int(time.time())}
+            save(p)
+        threading.Thread(target=autofix_worker, args=(pid, i, req, ff), daemon=True).start()
+        return view(load(pid))
+
+    @app.post('/admin/cover/{pid}/segments/{i}/autofix/stop')
+    def autofix_stop(pid: str, i: int, _=Depends(member)):
+        with lock:
+            p = load(pid)
+            a = seg_of(p, i).get('autofix') or {}
+            if a.get('status') == 'running':
+                a['stop'] = True
+                a['step'] = 'Sẽ dừng sau bước hiện tại'
+                save(p)
+        return view(load(pid))
+
+    def track_worker(pid, i, tid, filename, ff):
+        try:
+            res = motion_of(pid, i, filename, ff)
+            set_field(pid, i, tid, 'track', {'status': 'done', 'at': int(time.time()), **res})
+        except Exception as exc:
+            set_field(pid, i, tid, 'track', {'status': 'error', 'error': str(exc) or type(exc).__name__})
 
     @app.post('/admin/cover/{pid}/segments/{i}/track')
     def track_take(pid: str, i: int, req: TrackRequest, _=Depends(member)):
         """Pose, face, hands and optical flow of a take against its source segment, in the background."""
-        try:
-            import cv2, mediapipe  # noqa: F401
-        except ImportError:
+        if not have_tracking():
             raise HTTPException(503, 'Chưa cài mediapipe/opencv. Chạy lại 01_CAI_DAT.bat (hoặc pip install -r requirements.txt)')
         ff = need_ff()
         with lock:
@@ -911,6 +1177,10 @@ def install(g):
 
     @app.post('/admin/cover/{pid}/segments/{i}/revise')
     async def revise(pid: str, i: int, req: ReviseRequest, _=Depends(member)):
+        return await revise_core(pid, i, req.issue, req.lang)
+
+    async def revise_core(pid, i, issue, lang):
+        """Muse compares the source sheet with the latest take's sheet and rewrites the prompt for the given issues."""
         ff = need_ff()
         p = load(pid)
         seg = seg_of(p, i)
@@ -926,7 +1196,7 @@ def install(g):
         except RuntimeError as exc:
             raise HTTPException(400, str(exc))
         refs, lines = cast_refs(p)
-        reply = await vision_chat(revise_prompt(p, i, req.issue, req.lang, lines),
+        reply = await vision_chat(revise_prompt(p, i, issue, lang, lines),
                                   [data_url(d / f'sheet_{i}.jpg'), data_url(out)] + [r for r, _ in refs])
         try:
             parts = parse_sections(reply, ('VIDEO', 'CHANGES'))
@@ -1001,6 +1271,25 @@ def install(g):
             s.pop('chain_error', None)
             save(p)
 
+    def start_frame(p, i, ff):
+        """(start frame path, kind) for a new take of segment i: previous take's cut frame, clean frame or source frame."""
+        seg = p['segments'][i]
+        if chains(seg, i):
+            t = take(p['segments'][i - 1])
+            if not t:
+                raise HTTPException(400, f'Đoạn {i} chưa có video để nối khung cuối sang đoạn {i + 1}. '
+                                         'Tạo đoạn trước hoặc bỏ chọn nối khung')
+            try:
+                return chain_frame(ff, p, i, t['filename']), 'chain'
+            except RuntimeError as exc:
+                raise HTTPException(400, str(exc))
+        if seg.get('use_clean') and seg.get('clean'):
+            c = task_view(seg['clean']['task_id'])
+            if c['status'] != 'completed' or not c['filename']:
+                raise HTTPException(400, f'Khung sạch của đoạn {i + 1} chưa tạo xong')
+            return Path(CFG.media_dir) / c['filename'], 'clean'
+        return pdir(p['id']) / f'first_{i}.jpg', 'source'
+
     def chain_worker(pid, items, lang, account_id, ff):
         """Submit continuing segments in order, each once the previous segment's take from THIS run has finished
         (`base` = how many takes the previous segment had before it), never an older take.
@@ -1034,7 +1323,6 @@ def install(g):
         ff = need_ff()
         p = load(pid)
         idx = sorted(set(req.indexes if req.indexes is not None else range(len(p['segments']))))
-        d = pdir(pid)
         cap = limits(p)['max_attempts']
         for i in idx:
             if len(seg_of(p, i)['attempts']) >= cap:
@@ -1053,22 +1341,7 @@ def install(g):
                 if i - 1 in idx or (latest(prev) or {}).get('status') in ('queued', 'processing'):
                     later.append((i, seg['prompt'], len(prev['attempts']) - (0 if i - 1 in idx else 1)))
                     continue
-                t = take(prev)
-                if not t:
-                    raise HTTPException(400, f'Đoạn {i} chưa có video để nối khung cuối sang đoạn {i + 1}. '
-                                             'Tạo đoạn trước hoặc bỏ chọn nối khung')
-                try:
-                    frame = await asyncio.to_thread(chain_frame, ff, p, i, t['filename'])
-                except RuntimeError as exc:
-                    raise HTTPException(400, str(exc))
-                now.append((i, seg['prompt'], frame, 'chain'))
-            elif seg.get('use_clean') and seg.get('clean'):
-                c = task_view(seg['clean']['task_id'])
-                if c['status'] != 'completed' or not c['filename']:
-                    raise HTTPException(400, f'Khung sạch của đoạn {i + 1} chưa tạo xong')
-                now.append((i, seg['prompt'], Path(CFG.media_dir) / c['filename'], 'clean'))
-            else:
-                now.append((i, seg['prompt'], d / f'first_{i}.jpg', 'source'))
+            now.append((i, seg['prompt'], *await asyncio.to_thread(start_frame, p, i, ff)))
         for i, prompt, frame, source in now:
             await submit(pid, i, prompt, frame, source, req.lang, req.account_id)
         if later:
@@ -1118,7 +1391,14 @@ def install(g):
                 p['assembly'] = {'status': 'error', 'error': 'Dịch vụ khởi động lại khi đang ghép; bấm ghép lại'}
                 dirty = True
             for seg in p['segments']:
+                if (seg.get('autofix') or {}).get('status') == 'running':
+                    seg['autofix'].update(status='error', step=None, stop=False,
+                                          message='Dịch vụ khởi động lại khi đang tự sửa; bấm chạy lại')
+                    dirty = True
                 for a in seg['attempts']:
+                    if (a.get('score') or {}).get('status') == 'running':
+                        a['score'] = {'status': 'error', 'error': 'Dịch vụ khởi động lại khi đang chấm; bấm chấm lại'}
+                        dirty = True
                     if (a.get('track') or {}).get('status') == 'running':
                         a['track'] = {'status': 'error', 'error': 'Dịch vụ khởi động lại khi đang phân tích; bấm phân tích lại'}
                         dirty = True

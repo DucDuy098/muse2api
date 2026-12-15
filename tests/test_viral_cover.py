@@ -92,7 +92,7 @@ def make_client(tmp_path, reply='===VIDEO===\nprompt A\n===IMAGE===\nclean frame
 
     def stream(cookies, prompt, exp, timeout, account_id=None, images=None):
         calls['chat'].append((prompt, images))
-        yield reply
+        yield reply(prompt) if callable(reply) else reply
 
     async def create_video(req, _=None):
         tid = f'task_{len(calls["videos"])}'
@@ -445,3 +445,65 @@ def test_track_endpoint_runs_in_background(tmp_path, request):
     assert tr['status'] == 'done', tr
     assert len(tr['series']['t']) == 48 and 'motion_corr' in tr['summary']  # 6s segment at 8 samples/s
     assert (tmp_path / 'cover' / pid / 'track_src_0.json').is_file()
+
+
+def test_score_take_and_judge_parsing():
+    review = vc.parse_judge('ok\n===SCORES===\nnhan_dang: 6/10\nchuyen_dong: 7,5/10\nbo_cuc: 8\nloi_hinh: 4/10\n'
+                            'tong: 5/10\n===ISSUES===\n- 2.5s: tay phải thừa ngón\n* 4s: mặt đổi\n')
+    assert review['scores'] == {'nhan_dang': 6, 'chuyen_dong': 7.5, 'bo_cuc': 8, 'loi_hinh': 4, 'tong': 5}
+    assert review['issues'] == ['2.5s: tay phải thừa ngón', '4s: mặt đổi']
+    with pytest.raises(ValueError):
+        vc.parse_judge('===SCORES===\nnhan_dang: 6\n===ISSUES===\n- x')
+
+    assert vc.score_take()['score'] == 100
+    check = {'issues': ['ngắn hơn đoạn gốc (5.00s < 6.00s), bản ghép sẽ hụt', 'có 1.0s màn đen']}
+    track = {'status': 'done', 'issues': ['mất mặt ở 1.0–2.0s'],
+             'summary': {'motion_corr': 0.1, 'pose_mean': 0.85}}
+    s = vc.score_take(check, track)
+    assert [p['delta'] for p in s['parts']] == [-25, -20, -20, -30, -15] and s['score'] == s['auto'] == 0
+    s = vc.score_take({'issues': ['độ phân giải thấp (360×640)']}, None, review)
+    assert (s['auto'], s['judge'], s['score']) == (90, 5, 70)  # Muse's mark weighs half
+
+
+@needs_ff
+def test_autofix_loop_revises_until_target_then_respects_limits(tmp_path):
+    import time
+    marks = iter(['3', '9', '8'])
+
+    def reply(prompt):
+        if 'người duyệt chất lượng' in prompt:
+            return f'===SCORES===\ntong: {next(marks)}/10\n===ISSUES===\n- 1.0s: tay trái biến mất'
+        if 'kỹ sư prompt' in prompt:
+            return '===VIDEO===\nprompt B\n===CHANGES===\nthêm mỏ neo tay trái'
+        return '===VIDEO===\nprompt A\n===IMAGE===\nclean frame\n===NOTES===\nok'
+
+    c, calls = make_client(tmp_path, reply)
+    src = tmp_path / 'in.mp4'
+    make_source(src)
+    pid = c.post('/admin/cover', files={'file': ('in.mp4', src.read_bytes(), 'video/mp4')}).json()['id']
+    c.post(f'/admin/cover/{pid}/segments/0/write', json={})
+
+    def run(**body):
+        r = c.post(f'/admin/cover/{pid}/segments/0/autofix', json={'track': False, **body})
+        assert r.status_code == 200, r.text
+        for _ in range(240):
+            seg = c.get(f'/admin/cover/{pid}').json()['segments'][0]
+            if seg['autofix']['status'] != 'running':
+                return seg
+            time.sleep(0.25)
+        raise AssertionError('autofix did not finish')
+
+    seg = run(target=75, rounds=3)
+    af = seg['autofix']
+    # test clips: auto 70 (low-res -10, frozen colour bars -20); take 1 + Muse 3/10 -> 50, prompt revised;
+    # take 2 + Muse 9/10 -> 80 -> stop
+    assert af['status'] == 'done' and 'Đạt 80' in af['message'], af
+    assert [(x['round'], x['score']) for x in af['log']] == [(1, 50), (2, 80)]
+    assert len(calls['videos']) == 2 and calls['videos'][1].prompt == 'prompt B' and seg['prompt'] == 'prompt B'
+    assert seg['chosen'] == seg['attempts'][1]['task_id'] and af['best'] == 80
+    assert seg['attempts'][0]['score']['review']['issues'] == ['1.0s: tay trái biến mất']
+
+    c.patch(f'/admin/cover/{pid}/limits', json={'max_attempts': 2, 'budget': 40})
+    af = run(target=100, rounds=3)['autofix']  # best take (80) is below 100, but no take left
+    assert af['log'][0] == {'round': 0, 'task_id': seg['attempts'][1]['task_id'], 'score': 80}
+    assert 'giới hạn 2' in af['message'] and len(calls['videos']) == 2
