@@ -3,7 +3,7 @@
 ## 1. Cài gói hệ thống
 ```bash
 sudo apt update
-sudo apt install -y python3.11-venv postgresql nginx certbot python3-certbot-nginx chromium
+sudo apt install -y python3.11-venv postgresql nginx certbot python3-certbot-nginx chromium libgl1 libglib2.0-0   # libgl1, libglib2.0-0: opencv trong mediapipe (Cover phân tích chuyển động)
 ```
 
 ## 2. Clone repo + venv backend

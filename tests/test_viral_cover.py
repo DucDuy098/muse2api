@@ -373,3 +373,75 @@ def test_source_preview_is_h264_at_output_size(tmp_path):
     stamp = out.stat().st_mtime_ns
     assert c.get(f'/admin/cover/{pid}/preview.mp4').status_code == 200 and out.stat().st_mtime_ns == stamp  # made once
     assert c.get('/admin/cover/abcdef123456/preview.mp4').status_code == 404
+
+
+def series(flow, pose=None, faces=None, hands=None, pan=None):
+    n = len(flow)
+    return {'fps': 8, 'flow': flow, 'pan': pan or [[0.0, 0.0]] * n, 'pose': pose or [None] * n,
+            'faces': faces or [1] * n, 'hands': hands or [0] * n}
+
+
+def test_motion_compare_flags_timing_pose_faces_hands_camera():
+    import motion_track as mt
+    # same joints moved and scaled: same shape, different place
+    base = [[0.5 + 0.1 * (j % 3), 0.3 + 0.05 * j, 0.9] for j in range(13)]
+    moved = [[0.2 + (x - 0.5) * 0.5, 0.2 + (y - 0.3) * 0.5, v] for x, y, v in base]
+    shape, place = mt.pose_gap(base, moved)
+    assert shape < 0.01 and place > 0.2
+    other = [[x, 1 - y, v] for x, y, v in base]  # upside down
+    assert mt.pose_gap(base, other)[0] > 1
+
+    early = [0.0] + [0.05] * 16 + [0.001] * 16   # moves in the first 2s
+    late = [0.0] + [0.001] * 16 + [0.05] * 16    # same motion, 2s late
+    r = mt.compare(series(early), series(late))
+    assert r['summary']['motion_corr'] < 0 and any('nhịp chuyển động' in x for x in r['issues'])
+    assert mt.compare(series(early), series(early))['ok']
+
+    n = 33
+    lost = [1] * 8 + [0] * 8 + [1] * 17          # face gone 1.0–2.0s
+    r = mt.compare(series([0.001] * n), series([0.001] * n, faces=lost, hands=[2] * n,
+                                               pan=[[0.05, 0.0]] * n, pose=[moved] * n))
+    text = ' | '.join(r['issues'])
+    assert 'mất mặt ở 1.0–2.0s' in text and 'số bàn tay khác gốc' in text and 'máy tự di chuyển' in text
+    assert 'không thấy người' not in text  # source had no pose either
+    assert len(r['series']['t']) == n and r['series']['t'][8] == 1.0
+
+
+def have_mediapipe():
+    try:
+        import cv2, mediapipe  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+@needs_ff
+@pytest.mark.skipif(not have_mediapipe(), reason='mediapipe not installed')
+def test_track_endpoint_runs_in_background(tmp_path, request):
+    import shutil
+    import time
+    import motion_track as mt
+    try:  # models live in pytest's cache so they download once per machine
+        cached = mt.ensure_models(request.config.cache.mkdir('mediapipe_models'))
+    except Exception as exc:
+        pytest.skip(f'cannot fetch MediaPipe models: {exc}')
+    (tmp_path / 'models').mkdir()
+    for f in cached.values():
+        shutil.copy(f, tmp_path / 'models' / f.name)
+
+    c, _ = make_client(tmp_path)
+    src = tmp_path / 'in.mp4'
+    make_source(src)
+    pid = c.post('/admin/cover', files={'file': ('in.mp4', src.read_bytes(), 'video/mp4')}).json()['id']
+    assert c.post(f'/admin/cover/{pid}/segments/0/track', json={}).status_code == 400  # no take yet
+    c.post(f'/admin/cover/{pid}/segments/0/write', json={})
+    c.post(f'/admin/cover/{pid}/generate', json={'indexes': [0]})
+    assert c.post(f'/admin/cover/{pid}/segments/0/track', json={}).status_code == 200
+    for _ in range(120):
+        tr = c.get(f'/admin/cover/{pid}').json()['segments'][0]['attempts'][0]['track']
+        if tr['status'] != 'running':
+            break
+        time.sleep(0.5)
+    assert tr['status'] == 'done', tr
+    assert len(tr['series']['t']) == 48 and 'motion_corr' in tr['summary']  # 6s segment at 8 samples/s
+    assert (tmp_path / 'cover' / pid / 'track_src_0.json').is_file()

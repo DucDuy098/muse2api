@@ -703,6 +703,9 @@ def install(g):
     class AssembleRequest(BaseModel):
         keep_audio: bool = False
 
+    class TrackRequest(BaseModel):
+        task_id: str | None = Field(default=None, max_length=100)  # default: the take used when assembling
+
     class LimitsRequest(BaseModel):
         max_attempts: int = Field(ge=1, le=50)   # takes per segment
         budget: int = Field(ge=1, le=1000)       # Muse generations (videos + clean frames) for the whole project
@@ -766,6 +769,57 @@ def install(g):
     def delete_project(pid: str, _=Depends(member)):
         shutil.rmtree(pdir(pid), ignore_errors=True)
         return {'ok': True}
+
+    track_lock = threading.Lock()  # ponytail: MediaPipe is CPU-heavy, one analysis at a time
+
+    def set_track(pid, i, tid, value):
+        with lock:
+            p = load(pid)
+            for a in p['segments'][i]['attempts']:
+                if a['task_id'] == tid:
+                    a['track'] = value
+            save(p)
+
+    def track_worker(pid, i, tid, filename, ff):
+        import motion_track as mt
+        try:
+            with track_lock:
+                p = load(pid)
+                seg = p['segments'][i]
+                length = round(seg['end'] - seg['start'], 3)
+                models = Path(CFG.data_dir) / 'models'
+                # the source of a segment never changes: track it once
+                cache = pdir(pid) / f'track_src_{i}.json'
+                src = json.loads(cache.read_text('utf-8')) if cache.is_file() else None
+                if not src or src.get('span') != [seg['start'], seg['end']]:
+                    src = {**mt.track(ff, pdir(pid) / p['source'], seg['start'], length, models), 'span': [seg['start'], seg['end']]}
+                    cache.write_text(json.dumps(src), encoding='utf-8')
+                res = mt.compare(src, mt.track(ff, Path(CFG.media_dir) / filename, 0, length, models))
+            set_track(pid, i, tid, {'status': 'done', 'at': int(time.time()), **res})
+        except Exception as exc:
+            set_track(pid, i, tid, {'status': 'error', 'error': str(exc) or type(exc).__name__})
+
+    @app.post('/admin/cover/{pid}/segments/{i}/track')
+    def track_take(pid: str, i: int, req: TrackRequest, _=Depends(member)):
+        """Pose, face, hands and optical flow of a take against its source segment, in the background."""
+        try:
+            import cv2, mediapipe  # noqa: F401
+        except ImportError:
+            raise HTTPException(503, 'Chưa cài mediapipe/opencv. Chạy lại 01_CAI_DAT.bat (hoặc pip install -r requirements.txt)')
+        ff = need_ff()
+        with lock:
+            p = load(pid)
+            seg = seg_of(p, i)
+            t = task_view(req.task_id) if req.task_id else take(seg)
+            a = next((x for x in seg['attempts'] if t and x['task_id'] == t['task_id']), None)
+            if not a or t['status'] != 'completed' or not t['filename']:
+                raise HTTPException(400, f'Đoạn {i + 1} chưa có bản tạo xong để phân tích')
+            if (a.get('track') or {}).get('status') == 'running':
+                raise HTTPException(409, 'Đang phân tích bản này, chờ xong')
+            a['track'] = {'status': 'running'}
+            save(p)
+        threading.Thread(target=track_worker, args=(pid, i, a['task_id'], t['filename'], ff), daemon=True).start()
+        return view(load(pid))
 
     preview_lock = threading.Lock()  # ponytail: one transcode at a time across projects; per-project locks if it queues
 
@@ -1064,6 +1118,10 @@ def install(g):
                 p['assembly'] = {'status': 'error', 'error': 'Dịch vụ khởi động lại khi đang ghép; bấm ghép lại'}
                 dirty = True
             for seg in p['segments']:
+                for a in seg['attempts']:
+                    if (a.get('track') or {}).get('status') == 'running':
+                        a['track'] = {'status': 'error', 'error': 'Dịch vụ khởi động lại khi đang phân tích; bấm phân tích lại'}
+                        dirty = True
                 if seg.pop('waiting_chain', None):
                     seg['chain_error'] = 'Dịch vụ khởi động lại khi đang chờ đoạn trước; bấm tạo lại đoạn này'
                     dirty = True

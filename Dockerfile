@@ -15,8 +15,10 @@ RUN npm run build
 FROM python:3.11-slim AS backend
 WORKDIR /app
 
+# libgl1/libglib2.0-0: opencv-contrib (pulled in by mediapipe for Cover tracking) links them
 RUN apt-get update && apt-get install -y --no-install-recommends \
     chromium fonts-liberation fonts-noto-cjk \
+    libgl1 libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt ./

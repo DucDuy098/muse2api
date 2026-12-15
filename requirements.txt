@@ -7,3 +7,4 @@ python-multipart>=0.0.9
 asyncpg>=0.29
 itsdangerous>=2.2
 imageio-ffmpeg>=0.5
+mediapipe>=0.10.14       # Cover: pose, face, hands tracking (pulls opencv-contrib, numpy)

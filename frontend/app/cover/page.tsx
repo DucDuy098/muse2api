@@ -10,13 +10,14 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { ComparePlayer } from "@/components/compare-player";
+import { MotionReport, type MotionTrack } from "@/components/motion-report";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 
 interface Task { task_id: string; status: string; progress?: number | null; error?: string | null; url?: string | null; filename?: string | null }
 interface ClipCheck { ok: boolean; issues: string[]; duration: number; start_match: number | null }
-interface Attempt extends Task { prompt: string; at: number; frame?: "source" | "clean" | "chain"; check?: ClipCheck }
+interface Attempt extends Task { prompt: string; at: number; frame?: "source" | "clean" | "chain"; check?: ClipCheck; track?: MotionTrack }
 interface Segment {
   start: number; end: number; continues: boolean; tier: "micro" | "strong"; tier_guess: string; motion: number;
   frame_t: number; notes: string; prompt: string; image_prompt: string; warnings: string; vague: string[];
@@ -76,7 +77,7 @@ export default function CoverPage() {
 
   // Poll while Muse tasks or the assembly are still running.
   const running = !!p && (p.assembly?.status === "running" ||
-    p.segments.some((s) => s.waiting_chain || s.attempts.some((a) => live(a.status)) || live(s.clean?.status)));
+    p.segments.some((s) => s.waiting_chain || s.attempts.some((a) => live(a.status) || a.track?.status === "running") || live(s.clean?.status)));
   useEffect(() => {
     if (!running || !p) return;
     const t = setInterval(() => open(p.id), 4000);
@@ -416,9 +417,16 @@ export default function CoverPage() {
                     <div className="grid md:grid-cols-[240px_1fr] gap-3 items-start">
                       <video src={api.base + shown.url} controls className="w-full max-h-96 bg-black rounded" />
                       <div className="space-y-2">
-                        <Button size="sm" variant={compare === i ? "default" : "outline"} onClick={() => setCompare(compare === i ? null : i)}>
-                          {compare === i ? "Ẩn so sánh" : "So sánh với gốc"}
-                        </Button>
+                        <div className="flex flex-wrap gap-2">
+                          <Button size="sm" variant={compare === i ? "default" : "outline"} onClick={() => setCompare(compare === i ? null : i)}>
+                            {compare === i ? "Ẩn so sánh" : "So sánh với gốc"}
+                          </Button>
+                          <Button size="sm" variant="outline" disabled={!!busy || shown.track?.status === "running"}
+                            onClick={() => act(`track${i}`, () => api.post<Project>(`/admin/cover/${p.id}/segments/${i}/track`, { task_id: shown.task_id }),
+                              "Đang phân tích chuyển động")}>
+                            {shown.track?.status === "running" ? "Đang phân tích…" : shown.track ? "Phân tích lại chuyển động" : "Phân tích chuyển động"}
+                          </Button>
+                        </div>
                         {shown.check ? (
                           <div className={`text-sm ${shown.check.ok ? "text-muted-foreground" : "text-amber-600"}`}>
                             Kiểm tra kỹ thuật: {shown.check.ok ? "đạt" : shown.check.issues.join("; ")}
@@ -435,6 +443,7 @@ export default function CoverPage() {
                       </div>
                     </div>
                   )}
+                  {shown?.track && <MotionReport track={shown.track} />}
                   {shown?.url && compare === i && (
                     <ComparePlayer key={shown.task_id} source={preview} take={api.base + shown.url} start={s.start} length={s.end - s.start} />
                   )}
