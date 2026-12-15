@@ -491,6 +491,7 @@ def install(g):
         prompt: str | None = Field(default=None, max_length=20000)
         image_prompt: str | None = Field(default=None, max_length=4000)
         use_clean: bool | None = None
+        chain: bool | None = None  # continuing segment starts from the previous take's cut frame
         chosen: str | None = Field(default=None, max_length=100)  # task id of the take used when assembling
 
     class FrameRequest(BaseModel):
@@ -654,39 +655,116 @@ def install(g):
             save(p)
         return view(p)
 
+    def take(seg):
+        """Take used downstream: the chosen one, else the latest finished."""
+        done = [task_view(a['task_id']) for a in seg['attempts']]
+        done = [a for a in done if a['status'] == 'completed' and a['filename']]
+        return next((a for a in done if a['task_id'] == seg.get('chosen')), done[-1] if done else None)
+
+    def latest(seg):
+        return task_view(seg['attempts'][-1]['task_id']) if seg['attempts'] else None
+
+    def chains(seg, i):
+        # a clean frame the user picked wins; otherwise a continuing shot starts where the previous take is cut
+        return i > 0 and seg.get('continues') and seg.get('chain', True) and not seg.get('use_clean')
+
+    def chain_frame(ff, p, i, filename):
+        """Frame where the previous segment's take ends once assembly trims it to the source length."""
+        from film_merge import probe
+        prev, path = p['segments'][i - 1], Path(CFG.media_dir) / filename
+        t = max(0.0, min(probe(ff, path)[0], prev['end'] - prev['start']) - 0.1)
+        out = pdir(p['id']) / f'chain_{i}.jpg'
+        run(ff, ['-ss', f'{t:.3f}', '-i', str(path), '-frames:v', '1', '-q:v', '2', '-y', str(out)])
+        return out
+
+    async def submit(pid, i, prompt, frame, source, lang, account_id):
+        raw = Path(frame).read_bytes()
+        mime = 'image/png' if raw.startswith(b'\x89PNG') else ('image/webp' if raw[8:12] == b'WEBP' else 'image/jpeg')
+        w, h = target_size(load(pid)['info'])
+        res = await g['create_video'](g['VideoRequest'](
+            prompt=prompt, size=f'{w}x{h}', duration=10, prompt_language=lang, account_id=account_id,
+            reference_images=[f'data:{mime};base64,' + base64.b64encode(raw).decode()],
+            reference_roles=['first_frame']), _=None)
+        with lock:
+            p = load(pid)
+            s = p['segments'][i]
+            s['attempts'].append({'task_id': res['id'], 'prompt': prompt, 'at': int(time.time()), 'frame': source})
+            s.pop('waiting_chain', None)
+            s.pop('chain_error', None)
+            save(p)
+
+    def chain_worker(pid, items, lang, account_id, ff):
+        """Submit continuing segments in order, each once the previous segment's take from THIS run has finished
+        (`base` = how many takes the previous segment had before it), never an older take.
+        ponytail: in-memory thread; a restart drops the wait (marked on startup), user presses generate again."""
+        wait = getattr(CFG, 'video_timeout', 1800) * 2 + 600
+        for i, prompt, base in items:
+            try:
+                end = time.time() + wait
+                while True:
+                    prev = load(pid)['segments'][i - 1]
+                    a = latest(prev) if len(prev['attempts']) > base else None
+                    if a and a['status'] == 'completed' and a['filename']:
+                        break
+                    if (a and a['status'] in ('failed', 'missing')) or (not a and not prev.get('waiting_chain')):
+                        raise RuntimeError(f'Đoạn {i} lỗi hoặc chưa có video, không có khung cuối để nối')
+                    if time.time() > end:
+                        raise RuntimeError(f'Chờ đoạn {i} quá lâu')
+                    time.sleep(1)
+                frame = chain_frame(ff, load(pid), i, a['filename'])
+                asyncio.run(submit(pid, i, prompt, frame, 'chain', lang, account_id))
+            except Exception as exc:
+                with lock:
+                    p = load(pid)
+                    s = p['segments'][i]
+                    s.pop('waiting_chain', None)
+                    s['chain_error'] = str(exc) or type(exc).__name__
+                    save(p)
+
     @app.post('/admin/cover/{pid}/generate')
     async def generate(pid: str, req: GenerateRequest, _=Depends(member)):
+        ff = need_ff()
         p = load(pid)
-        idx = req.indexes if req.indexes is not None else list(range(len(p['segments'])))
+        idx = sorted(set(req.indexes if req.indexes is not None else range(len(p['segments']))))
         d = pdir(pid)
-        w, h = target_size(p['info'])
-        jobs = []
+        now, later = [], []
         for i in idx:
             seg = seg_of(p, i)
             if not seg.get('prompt', '').strip():
                 raise HTTPException(400, f'Đoạn {i + 1} chưa có prompt')
-            frame = d / f'first_{i}.jpg'
-            if seg.get('use_clean') and seg.get('clean'):
+            if seg.get('waiting_chain') or (latest(seg) or {}).get('status') in ('queued', 'processing'):
+                raise HTTPException(409, f'Đoạn {i + 1} đang tạo, chờ xong')
+            if chains(seg, i):
+                prev = p['segments'][i - 1]
+                if i - 1 in idx or (latest(prev) or {}).get('status') in ('queued', 'processing'):
+                    later.append((i, seg['prompt'], len(prev['attempts']) - (0 if i - 1 in idx else 1)))
+                    continue
+                t = take(prev)
+                if not t:
+                    raise HTTPException(400, f'Đoạn {i} chưa có video để nối khung cuối sang đoạn {i + 1}. '
+                                             'Tạo đoạn trước hoặc bỏ chọn nối khung')
+                try:
+                    frame = await asyncio.to_thread(chain_frame, ff, p, i, t['filename'])
+                except RuntimeError as exc:
+                    raise HTTPException(400, str(exc))
+                now.append((i, seg['prompt'], frame, 'chain'))
+            elif seg.get('use_clean') and seg.get('clean'):
                 c = task_view(seg['clean']['task_id'])
                 if c['status'] != 'completed' or not c['filename']:
                     raise HTTPException(400, f'Khung sạch của đoạn {i + 1} chưa tạo xong')
-                frame = Path(CFG.media_dir) / c['filename']
-            jobs.append((i, seg['prompt'], frame))
-        submitted = []
-        for i, prompt, frame in jobs:
-            raw = frame.read_bytes()
-            mime = 'image/png' if raw.startswith(b'\x89PNG') else ('image/webp' if raw[8:12] == b'WEBP' else 'image/jpeg')
-            res = await g['create_video'](g['VideoRequest'](
-                prompt=prompt, size=f'{w}x{h}', duration=10, prompt_language=req.lang, account_id=req.account_id,
-                reference_images=[f'data:{mime};base64,' + base64.b64encode(raw).decode()],
-                reference_roles=['first_frame']), _=None)
-            submitted.append((i, res['id'], prompt))
-        with lock:
-            p = load(pid)
-            for i, tid, prompt in submitted:
-                p['segments'][i]['attempts'].append({'task_id': tid, 'prompt': prompt, 'at': int(time.time())})
-            save(p)
-        return view(p)
+                now.append((i, seg['prompt'], Path(CFG.media_dir) / c['filename'], 'clean'))
+            else:
+                now.append((i, seg['prompt'], d / f'first_{i}.jpg', 'source'))
+        for i, prompt, frame, source in now:
+            await submit(pid, i, prompt, frame, source, req.lang, req.account_id)
+        if later:
+            with lock:
+                p = load(pid)
+                for i, *_ in later:
+                    p['segments'][i].update(waiting_chain=True, chain_error=None)
+                save(p)
+            threading.Thread(target=chain_worker, args=(pid, later, req.lang, req.account_id, ff), daemon=True).start()
+        return view(load(pid))
 
     @app.post('/admin/cover/{pid}/assemble')
     def assemble_cover(pid: str, req: AssembleRequest, _=Depends(member)):
@@ -697,11 +775,9 @@ def install(g):
                 raise HTTPException(409, 'Đang ghép, chờ xong')
             clips = []
             for i, seg in enumerate(p['segments']):
-                done = [task_view(a['task_id']) for a in seg['attempts']]
-                done = [a for a in done if a['status'] == 'completed' and a['filename']]
-                if not done:
+                chosen = take(seg)
+                if not chosen:
                     raise HTTPException(400, f'Đoạn {i + 1} chưa có video tạo xong')
-                chosen = next((a for a in done if a['task_id'] == seg.get('chosen')), done[-1])
                 clips.append((chosen['filename'], round(seg['end'] - seg['start'], 3)))
             p['assembly'] = {'status': 'running', 'keep_audio': req.keep_audio}
             save(p)
@@ -723,8 +799,15 @@ def install(g):
     for f in root.glob('*/project.json') if root.exists() else []:
         try:
             p = json.loads(f.read_text('utf-8'))
+            dirty = False
             if (p.get('assembly') or {}).get('status') == 'running':
                 p['assembly'] = {'status': 'error', 'error': 'Dịch vụ khởi động lại khi đang ghép; bấm ghép lại'}
+                dirty = True
+            for seg in p['segments']:
+                if seg.pop('waiting_chain', None):
+                    seg['chain_error'] = 'Dịch vụ khởi động lại khi đang chờ đoạn trước; bấm tạo lại đoạn này'
+                    dirty = True
+            if dirty:
                 save(p)
         except (ValueError, KeyError):
             continue

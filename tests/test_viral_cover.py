@@ -97,6 +97,9 @@ def make_client(tmp_path, reply='===VIDEO===\nprompt A\n===IMAGE===\nclean frame
     async def create_video(req, _=None):
         tid = f'task_{len(calls["videos"])}'
         calls['videos'].append(req)
+        if req.prompt == 'FAIL':
+            tasks[tid] = {'status': 'failed', 'error': 'Muse lỗi', 'result': None}
+            return {'id': tid}
         make_source(media / f'{tid}.mp4')
         tasks[tid] = {'status': 'completed', 'result': {'filename': f'{tid}.mp4'}}
         return {'id': tid}
@@ -161,3 +164,79 @@ def test_assemble_without_source_audio_trims_to_segments(tmp_path):
     name = vc.assemble(FF, media, media / 'a.mp4', info, [('a.mp4', 3.0), ('b.mp4', 5.0)], keep_audio=False)
     out = vc.probe_info(FF, media / name)
     assert (out['width'], out['height']) == (720, 1280) and abs(out['duration'] - 8) < 0.3 and out['has_audio']
+
+
+def make_long(path):
+    """One 15s shot: split evenly into 2 segments, the second continues the first."""
+    subprocess.run([FF, '-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=s=360x640:d=15:r=30',
+                    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', str(path)], check=True)
+
+
+def long_project(tmp_path, prompts=('prompt A', 'prompt B')):
+    c, calls = make_client(tmp_path)
+    src = tmp_path / 'long.mp4'
+    make_long(src)
+    pid = c.post('/admin/cover', files={'file': ('long.mp4', src.read_bytes(), 'video/mp4')}).json()['id']
+    for i, text in enumerate(prompts):
+        c.patch(f'/admin/cover/{pid}/segments/{i}', json={'prompt': text})
+    return c, calls, pid
+
+
+def wait_for(c, pid, cond):
+    for _ in range(150):
+        p = c.get(f'/admin/cover/{pid}').json()
+        if cond(p):
+            return p
+        __import__('time').sleep(0.1)
+    raise AssertionError(p)
+
+
+@needs_ff
+def test_continuing_segment_starts_from_previous_take_cut_frame(tmp_path):
+    c, calls, pid = long_project(tmp_path)
+    p = c.get(f'/admin/cover/{pid}').json()
+    assert [s['continues'] for s in p['segments']] == [False, True]
+    c.post(f'/admin/cover/{pid}/generate', json={})
+    p = wait_for(c, pid, lambda p: p['segments'][1]['attempts'])
+    s1 = p['segments'][1]
+    assert s1['attempts'][0]['frame'] == 'chain' and not s1.get('waiting_chain') and not s1.get('chain_error')
+    chain = tmp_path / 'cover' / pid / 'chain_1.jpg'
+    assert calls['videos'][1].reference_images[0] == vc_data_url(chain)
+    assert chain.read_bytes() != (tmp_path / 'cover' / pid / 'first_1.jpg').read_bytes()
+    # previous take already exists: regenerating only segment 2 chains right away from that take
+    c.post(f'/admin/cover/{pid}/generate', json={'indexes': [1]})
+    assert c.get(f'/admin/cover/{pid}').json()['segments'][1]['attempts'][1]['frame'] == 'chain'
+
+
+def vc_data_url(path):
+    import base64
+    return 'data:image/jpeg;base64,' + base64.b64encode(path.read_bytes()).decode()
+
+
+@needs_ff
+def test_chain_needs_previous_take_unless_turned_off(tmp_path):
+    c, calls, pid = long_project(tmp_path)
+    r = c.post(f'/admin/cover/{pid}/generate', json={'indexes': [1]})
+    assert r.status_code == 400 and 'nối khung' in r.json()['detail']
+    c.patch(f'/admin/cover/{pid}/segments/1', json={'chain': False})
+    p = c.post(f'/admin/cover/{pid}/generate', json={'indexes': [1]}).json()
+    assert p['segments'][1]['attempts'][0]['frame'] == 'source'
+
+
+@needs_ff
+def test_chain_after_failed_previous_take_reports_error(tmp_path):
+    c, calls, pid = long_project(tmp_path, ('FAIL', 'prompt B'))
+    c.post(f'/admin/cover/{pid}/generate', json={})
+    p = wait_for(c, pid, lambda p: p['segments'][1].get('chain_error'))
+    assert not p['segments'][1]['attempts'] and len(calls['videos']) == 1
+
+
+@needs_ff
+def test_chain_never_falls_back_to_an_older_previous_take(tmp_path):
+    c, calls, pid = long_project(tmp_path)
+    c.post(f'/admin/cover/{pid}/generate', json={})
+    wait_for(c, pid, lambda p: p['segments'][1]['attempts'])
+    c.patch(f'/admin/cover/{pid}/segments/0', json={'prompt': 'FAIL'})  # old segment-1 take stays "completed"
+    c.post(f'/admin/cover/{pid}/generate', json={})
+    p = wait_for(c, pid, lambda p: p['segments'][1].get('chain_error'))
+    assert len(p['segments'][1]['attempts']) == 1 and len(calls['videos']) == 3

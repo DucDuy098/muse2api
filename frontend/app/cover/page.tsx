@@ -14,11 +14,12 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Textarea } from "@/components/ui/textarea";
 
 interface Task { task_id: string; status: string; progress?: number | null; error?: string | null; url?: string | null; filename?: string | null }
-interface Attempt extends Task { prompt: string; at: number }
+interface Attempt extends Task { prompt: string; at: number; frame?: "source" | "clean" | "chain" }
 interface Segment {
   start: number; end: number; continues: boolean; tier: "micro" | "strong"; tier_guess: string; motion: number;
   frame_t: number; notes: string; prompt: string; image_prompt: string; warnings: string; vague: string[];
   attempts: Attempt[]; clean: Task | null; use_clean: boolean; chosen?: string | null;
+  chain?: boolean; waiting_chain?: boolean; chain_error?: string | null;
 }
 interface Project {
   id: string; name: string; source: string; motion: number; cuts: number[];
@@ -64,7 +65,7 @@ export default function CoverPage() {
 
   // Poll while Muse tasks or the assembly are still running.
   const running = !!p && (p.assembly?.status === "running" ||
-    p.segments.some((s) => s.attempts.some((a) => live(a.status)) || live(s.clean?.status)));
+    p.segments.some((s) => s.waiting_chain || s.attempts.some((a) => live(a.status)) || live(s.clean?.status)));
   useEffect(() => {
     if (!running || !p) return;
     const t = setInterval(() => open(p.id), 4000);
@@ -289,13 +290,32 @@ export default function CoverPage() {
                     </div>
                   </details>
 
+                  {s.continues && i > 0 && (
+                    <div className="text-sm space-y-1">
+                      <label className="flex items-center gap-2">
+                        <input type="checkbox" checked={s.chain !== false} disabled={s.use_clean}
+                          onChange={(e) => patch(i, { chain: e.target.checked })} />
+                        Nối từ khung cuối của đoạn {i} đã tạo (giữ liền mạch cùng cú máy)
+                        {s.use_clean && <span className="text-muted-foreground">— đang dùng khung sạch thay thế</span>}
+                      </label>
+                      {s.chain !== false && !s.use_clean && (
+                        <div className="text-muted-foreground">Đoạn này chờ đoạn {i} tạo xong, lấy khung tại giây cắt ghép rồi mới gửi Muse.</div>
+                      )}
+                      {s.waiting_chain && <div>Đang chờ đoạn {i} xong để lấy khung nối…</div>}
+                      {s.chain_error && <div className="text-destructive">Chưa nối được: {s.chain_error}</div>}
+                    </div>
+                  )}
+
                   <div className="flex flex-wrap items-center gap-3">
-                    <Button variant="outline" disabled={!!busy || !s.prompt.trim() || live(last?.status)}
+                    <Button variant="outline" disabled={!!busy || !s.prompt.trim() || live(last?.status) || !!s.waiting_chain}
                       onClick={() => act(`gen${i}`, () => api.post<Project>(`/admin/cover/${p.id}/generate`,
                         { indexes: [i], lang, account_id: accountId === "auto" ? null : accountId }), `Đã gửi đoạn ${i + 1}`)}>
                       {s.attempts.length ? "Tạo lại đoạn này" : "Tạo đoạn này"}
                     </Button>
-                    {last && <span className="text-sm">Lần {s.attempts.length}: {last.status === "completed" ? "xong" :
+                    {last?.frame === "chain" && (
+                      <img src={`${file(`chain_${i}.jpg`)}?t=${last.at}`} alt="Khung nối" title="Khung đầu lấy từ đoạn trước" className="h-14 rounded border" />
+                    )}
+                    {last && <span className="text-sm">Lần {s.attempts.length} ({last.frame === "chain" ? "nối khung đoạn trước" : last.frame === "clean" ? "khung sạch" : "khung gốc"}): {last.status === "completed" ? "xong" :
                       last.status === "failed" ? `lỗi — ${last.error}` : last.status === "missing" ? "không còn trong Tác vụ" : `đang tạo ${last.progress ?? 0}%`}</span>}
                     {done.length > 1 && (
                       <Select value={shown?.task_id ?? ""} onValueChange={(v) => v && patch(i, { chosen: v })}>
