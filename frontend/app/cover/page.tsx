@@ -9,6 +9,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { ComparePlayer } from "@/components/compare-player";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
@@ -55,6 +56,8 @@ export default function CoverPage() {
   const nameRef = useRef<HTMLInputElement>(null);
 
   const file = (name: string) => `${api.base}/admin/cover/${p?.id}/files/${name}`;
+  const preview = `${api.base}/admin/cover/${p?.id}/preview.mp4`;
+  const [compare, setCompare] = useState<number | null>(null); // segment index; -1 = the assembled cover
   const loadRows = useCallback(() => api.get<ProjectRow[]>("/admin/cover").then(setRows).catch(() => {}), []);
   const open = useCallback((id: string) => api.get<Project>(`/admin/cover/${id}`).then((x) => {
     setP(x);
@@ -413,6 +416,9 @@ export default function CoverPage() {
                     <div className="grid md:grid-cols-[240px_1fr] gap-3 items-start">
                       <video src={api.base + shown.url} controls className="w-full max-h-96 bg-black rounded" />
                       <div className="space-y-2">
+                        <Button size="sm" variant={compare === i ? "default" : "outline"} onClick={() => setCompare(compare === i ? null : i)}>
+                          {compare === i ? "Ẩn so sánh" : "So sánh với gốc"}
+                        </Button>
                         {shown.check ? (
                           <div className={`text-sm ${shown.check.ok ? "text-muted-foreground" : "text-amber-600"}`}>
                             Kiểm tra kỹ thuật: {shown.check.ok ? "đạt" : shown.check.issues.join("; ")}
@@ -428,6 +434,9 @@ export default function CoverPage() {
                         </Button>
                       </div>
                     </div>
+                  )}
+                  {shown?.url && compare === i && (
+                    <ComparePlayer key={shown.task_id} source={preview} take={api.base + shown.url} start={s.start} length={s.end - s.start} />
                   )}
                 </CardContent>
               </Card>
@@ -453,7 +462,7 @@ export default function CoverPage() {
                 {p.assembly?.status === "error" && <span className="text-destructive">{p.assembly.error}</span>}
               </div>
               {p.assembly?.status === "done" && p.assembly.url && (
-                <video src={api.base + p.assembly.url} controls className="max-h-[480px] bg-black rounded" />
+                <ComparePlayer key={p.assembly.filename} source={preview} take={api.base + p.assembly.url} start={0} length={p.info.duration} />
               )}
             </CardContent>
           </Card>

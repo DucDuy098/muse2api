@@ -767,6 +767,29 @@ def install(g):
         shutil.rmtree(pdir(pid), ignore_errors=True)
         return {'ok': True}
 
+    preview_lock = threading.Lock()  # ponytail: one transcode at a time across projects; per-project locks if it queues
+
+    @app.get('/admin/cover/{pid}/preview.mp4')
+    def source_preview(pid: str, _=Depends(member)):
+        """Source re-encoded once to H.264 at the output size, keyframe every 0.5s: plays in every browser (HEVC
+        sources often do not) and seeks precisely for the side-by-side compare."""
+        d = pdir(pid)
+        out = d / 'preview.mp4'
+        if not out.is_file():
+            ff = need_ff()
+            with preview_lock:
+                if not out.is_file():
+                    p = load(pid)
+                    tmp = d / 'preview_tmp.mp4'
+                    try:
+                        run(ff, ['-i', str(d / p['source']), '-vf', f'scale={target_size(p["info"])[0]}:-2',
+                                 '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '26', '-pix_fmt', 'yuv420p', '-g', '12',
+                                 '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', '-y', str(tmp)])
+                    except RuntimeError as exc:
+                        raise HTTPException(500, f'Không tạo được bản xem của video gốc: {exc}')
+                    tmp.replace(out)
+        return FileResponse(out, media_type='video/mp4')
+
     @app.get('/admin/cover/{pid}/files/{name}')
     def get_file(pid: str, name: str, _=Depends(member)):
         if not FILE_RE.match(name):

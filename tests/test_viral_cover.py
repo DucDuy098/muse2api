@@ -357,3 +357,19 @@ def test_retry_cap_budget_and_take_checks(tmp_path):
     a = c.get(f'/admin/cover/{pid}').json()['segments'][0]['attempts'][0]
     assert abs(a['check']['duration'] - 12) < 0.2 and any('độ phân giải thấp' in x for x in a['check']['issues'])
     assert a['check']['start_match'] > 0.9  # take starts like the source first frame (same test pattern)
+
+
+@needs_ff
+def test_source_preview_is_h264_at_output_size(tmp_path):
+    c, _ = make_client(tmp_path)
+    src = tmp_path / 'in.mp4'
+    make_source(src)
+    pid = c.post('/admin/cover', files={'file': ('in.mp4', src.read_bytes(), 'video/mp4')}).json()['id']
+    r = c.get(f'/admin/cover/{pid}/preview.mp4')
+    assert r.status_code == 200 and r.headers['content-type'] == 'video/mp4'
+    out = tmp_path / 'cover' / pid / 'preview.mp4'
+    info = vc.probe_info(FF, out)
+    assert (info['video_codec'], info['width'], info['height'], info['has_audio']) == ('h264', 720, 1280, True)
+    stamp = out.stat().st_mtime_ns
+    assert c.get(f'/admin/cover/{pid}/preview.mp4').status_code == 200 and out.stat().st_mtime_ns == stamp  # made once
+    assert c.get('/admin/cover/abcdef123456/preview.mp4').status_code == 404
