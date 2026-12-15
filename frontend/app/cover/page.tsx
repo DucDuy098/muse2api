@@ -14,7 +14,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Textarea } from "@/components/ui/textarea";
 
 interface Task { task_id: string; status: string; progress?: number | null; error?: string | null; url?: string | null; filename?: string | null }
-interface Attempt extends Task { prompt: string; at: number; frame?: "source" | "clean" | "chain" }
+interface ClipCheck { ok: boolean; issues: string[]; duration: number; start_match: number | null }
+interface Attempt extends Task { prompt: string; at: number; frame?: "source" | "clean" | "chain"; check?: ClipCheck }
 interface Segment {
   start: number; end: number; continues: boolean; tier: "micro" | "strong"; tier_guess: string; motion: number;
   frame_t: number; notes: string; prompt: string; image_prompt: string; warnings: string; vague: string[];
@@ -30,6 +31,7 @@ interface Project {
   assembly: { status: string; filename?: string; url?: string; error?: string; keep_audio?: boolean } | null;
   cast: { characters: string[]; product: string | null };
   cast_lines: { kind: "character" | "product"; id: string; name: string; images: number[]; dropped: number }[];
+  limits: { max_attempts: number; budget: number }; used: number;
 }
 interface ProjectRow { id: string; name: string; created: number; duration: number; segments: number }
 
@@ -133,6 +135,8 @@ export default function CoverPage() {
   const allDone = !!p && p.segments.every((s) => s.attempts.some((a) => a.status === "completed"));
   const setCast = (cast: Project["cast"]) =>
     act("cast", () => api.patch<Project>(`/admin/cover/${p!.id}/cast`, cast));
+  const setLimits = (lim: Project["limits"]) =>
+    act("limits", () => api.patch<Project>(`/admin/cover/${p!.id}/limits`, lim), "Đã lưu giới hạn");
   const imgRange = (n: number[]) => (n.length > 1 ? `Ảnh ${n[0]}–${n[n.length - 1]}` : n.length ? `Ảnh ${n[0]}` : "không có ảnh");
 
   return (
@@ -201,6 +205,17 @@ export default function CoverPage() {
                         {accounts.filter((a) => a.enabled).map((a) => <SelectItem key={a.id} value={a.id}>{a.label || a.id}</SelectItem>)}
                       </SelectContent>
                     </Select>
+                  </div>
+                  <div className="space-y-1" key={`lim-${p.id}-${p.limits.max_attempts}-${p.limits.budget}`}>
+                    <Label>Giới hạn (mỗi đoạn / cả dự án)</Label>
+                    <div className="flex items-center gap-1 text-sm">
+                      <Input type="number" min={1} max={50} defaultValue={p.limits.max_attempts} className="w-16" aria-label="Số lần tạo tối đa mỗi đoạn"
+                        onBlur={(e) => setLimits({ ...p.limits, max_attempts: Number(e.target.value) })} />
+                      <span>lần /</span>
+                      <Input type="number" min={1} max={1000} defaultValue={p.limits.budget} className="w-20" aria-label="Tổng lượt tạo của dự án"
+                        onBlur={(e) => setLimits({ ...p.limits, budget: Number(e.target.value) })} />
+                      <span className={p.used >= p.limits.budget ? "text-destructive" : "text-muted-foreground"}>lượt · đã dùng {p.used}</span>
+                    </div>
                   </div>
                   <Button variant="outline" onClick={writeAll} disabled={!!busy}>Viết prompt cho tất cả đoạn</Button>
                   <Button disabled={!!busy || p.segments.some((s) => !s.prompt.trim())}
@@ -385,7 +400,7 @@ export default function CoverPage() {
                     {last?.frame === "chain" && (
                       <img src={`${file(`chain_${i}.jpg`)}?t=${last.at}`} alt="Khung nối" title="Khung đầu lấy từ đoạn trước" className="h-14 rounded border" />
                     )}
-                    {last && <span className="text-sm">Lần {s.attempts.length} ({last.frame === "chain" ? "nối khung đoạn trước" : last.frame === "clean" ? "khung sạch" : "khung gốc"}): {last.status === "completed" ? "xong" :
+                    {last && <span className="text-sm">Lần {s.attempts.length}/{p.limits.max_attempts} ({last.frame === "chain" ? "nối khung đoạn trước" : last.frame === "clean" ? "khung sạch" : "khung gốc"}): {last.status === "completed" ? "xong" :
                       last.status === "failed" ? `lỗi — ${last.error}` : last.status === "missing" ? "không còn trong Tác vụ" : `đang tạo ${last.progress ?? 0}%`}</span>}
                     {done.length > 1 && (
                       <Select value={shown?.task_id ?? ""} onValueChange={(v) => v && patch(i, { chosen: v })}>
@@ -398,6 +413,12 @@ export default function CoverPage() {
                     <div className="grid md:grid-cols-[240px_1fr] gap-3 items-start">
                       <video src={api.base + shown.url} controls className="w-full max-h-96 bg-black rounded" />
                       <div className="space-y-2">
+                        {shown.check ? (
+                          <div className={`text-sm ${shown.check.ok ? "text-muted-foreground" : "text-amber-600"}`}>
+                            Kiểm tra kỹ thuật: {shown.check.ok ? "đạt" : shown.check.issues.join("; ")}
+                            {shown.check.start_match !== null && ` · giống khung đầu ${shown.check.start_match.toFixed(2)}`}
+                          </div>
+                        ) : <div className="text-sm text-muted-foreground">Đang kiểm tra kỹ thuật…</div>}
                         <Label>Chưa giống gốc? Mô tả lỗi để Muse so khung gốc với khung đã tạo và chỉ sửa phần lệch</Label>
                         <Textarea rows={3} value={issues[i] ?? ""} onChange={(e) => setIssues((x) => ({ ...x, [i]: e.target.value }))}
                           placeholder="VD: giây 4 máy tự zoom vào / tay phải thừa ngón / mặt đổi khi quay người / da như nhựa" />

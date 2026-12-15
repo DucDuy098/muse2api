@@ -413,6 +413,74 @@ def vague_words(prompt):
 
 # ---------------- assembly ----------------
 
+BLACK_MAX = 0.5    # seconds of black frames before a take is flagged
+FREEZE_MAX = 2.0   # seconds of frozen picture before a take is flagged
+CHAIN_MATCH = 0.9  # ponytail: thumbnail similarity, same shot ~0.98, other photo of same person ~0.78; tune on real takes
+
+
+def parse_clip_report(err, duration):
+    """blackdetect + freezedetect log -> (black seconds, longest freeze seconds). A freeze still open at the end runs to it."""
+    black = sum(float(x) for x in re.findall(r'black_duration:\s*([\d.]+)', err))
+    starts = [float(x) for x in re.findall(r'freeze_start:\s*([\d.]+)', err)]
+    lens = [float(x) for x in re.findall(r'freeze_duration:\s*([\d.]+)', err)]
+    if len(starts) > len(lens):
+        lens.append(max(0.0, duration - starts[-1]))
+    return round(black, 2), round(max(lens, default=0.0), 2)
+
+
+def clip_issues(rep, want_len, want_size, chained):
+    issues = []
+    if rep['duration'] < want_len - 0.05:
+        issues.append(f'ngắn hơn đoạn gốc ({rep["duration"]:.2f}s < {want_len:.2f}s), bản ghép sẽ hụt')
+    w, h = rep['size']
+    if abs(w / h - want_size[0] / want_size[1]) > 0.02:
+        issues.append(f'sai tỉ lệ khung ({w}×{h}, cần {want_size[0]}×{want_size[1]})')
+    elif h < 0.9 * want_size[1]:
+        issues.append(f'độ phân giải thấp ({w}×{h})')
+    if rep['black'] >= BLACK_MAX:
+        issues.append(f'có {rep["black"]:.1f}s màn đen')
+    if rep['freeze'] >= FREEZE_MAX:
+        issues.append(f'đứng hình {rep["freeze"]:.1f}s')
+    if chained and rep['start_match'] is not None and rep['start_match'] < CHAIN_MATCH:
+        issues.append(f'khung đầu lệch khung nối (giống {rep["start_match"]:.2f}), chỗ nối sẽ giật')
+    return issues
+
+
+def frame_similarity(ff, a, b):
+    """1 - mean gray difference of 18x32 thumbnails of the first frames: robust to noise, drops when framing jumps.
+    (SSIM scored unrelated pictures 0.67, too close to a match to judge a cut.)"""
+    def thumb(p):
+        return run(ff, ['-i', str(p), '-frames:v', '1', '-vf', 'scale=18:32,format=gray', '-f', 'rawvideo', '-'], binary=True)
+    x, y = thumb(a), thumb(b)
+    if not x or len(x) != len(y):
+        raise RuntimeError('không so được khung đầu')
+    return round(1 - sum(abs(p - q) for p, q in zip(x, y)) / len(x) / 255, 3)
+
+
+def check_clip(ff, path, want_len, want_size, start_frame=None, chained=False):
+    """Technical check of one generated take: length, size, black frames, frozen picture, match to its start frame."""
+    try:
+        info = probe_info(ff, path)
+    except ValueError:
+        return {'ok': False, 'issues': ['không đọc được file video'], 'duration': 0, 'size': [0, 0],
+                'black': 0, 'freeze': 0, 'start_match': None}
+    err = subprocess.run([ff, '-hide_banner', '-nostdin', '-i', str(path), '-an', '-vf',
+                          f'blackdetect=d=0.2:pix_th=0.10,freezedetect=n=0.003:d={FREEZE_MAX}', '-f', 'null', '-'],
+                         capture_output=True, text=True, encoding='utf-8', errors='replace').stderr
+    black, freeze = parse_clip_report(err, info['duration'])
+    match = None
+    if start_frame and Path(start_frame).is_file():
+        try:
+            match = frame_similarity(ff, path, start_frame)
+        except RuntimeError:
+            match = None
+    rep = {'duration': info['duration'], 'size': [info['width'], info['height']], 'black': black, 'freeze': freeze,
+           'start_match': match}
+    rep['issues'] = clip_issues(rep, want_len, want_size, chained)
+    rep['ok'] = not rep['issues']
+    return rep
+
+
 def target_size(info):
     w, h = info['width'], info['height']
     return (720, 1280) if h > w else ((1280, 720) if w > h else (720, 720))
@@ -508,8 +576,53 @@ def install(g):
         return {'task_id': tid, 'status': t['status'], 'progress': t.get('progress'), 'error': t.get('error'),
                 'url': t.get('url'), 'filename': res.get('filename')}
 
+    DEFAULT_LIMITS = {'max_attempts': 5, 'budget': 40}
+
+    def limits(p):
+        return {**DEFAULT_LIMITS, **(p.get('limits') or {})}
+
+    def used(p):
+        # projects made before the counter: every take plus the current clean frame of each segment
+        return p.get('used', sum(len(s['attempts']) + bool(s.get('clean')) for s in p['segments']))
+
+    def spend(p, n):
+        """Refuse before Muse is called when n more generations would pass the project budget."""
+        lim = limits(p)['budget']
+        if used(p) + n > lim:
+            raise HTTPException(400, f'Hết ngân sách dự án: đã dùng {used(p)}/{lim} lượt tạo, cần thêm {n}. '
+                                     'Tăng giới hạn nếu muốn tạo tiếp')
+
+    def check_takes(pid):
+        """Run the technical check once per finished take; ffmpeg runs outside the lock."""
+        p = load(pid)
+        todo = []
+        for i, seg in enumerate(p['segments']):
+            for k, a in enumerate(seg['attempts']):
+                t = task_view(a['task_id'])
+                if 'check' not in a and t['status'] == 'completed' and t['filename']:
+                    todo.append((i, k, a, t['filename']))
+        if not todo:
+            return
+        ff = ffmpeg_exe()
+        if not ff:
+            return
+        size = target_size(p['info'])
+        done = []
+        for i, k, a, name in todo:
+            seg = p['segments'][i]
+            done.append((i, k, a['task_id'], check_clip(ff, Path(CFG.media_dir) / name, round(seg['end'] - seg['start'], 3),
+                                                         size, a.get('frame_file'), a.get('frame') == 'chain')))
+        with lock:
+            p = load(pid)
+            for i, k, tid, rep in done:
+                a = p['segments'][i]['attempts'][k]
+                if a['task_id'] == tid:
+                    a['check'] = rep
+            save(p)
+
     def view(p):
         out = json.loads(json.dumps(p))
+        out['limits'], out['used'] = limits(p), used(p)
         for s in out['segments']:
             s['attempts'] = [{**a, **task_view(a['task_id'])} for a in s['attempts']]
             if s.get('clean'):
@@ -590,6 +703,10 @@ def install(g):
     class AssembleRequest(BaseModel):
         keep_audio: bool = False
 
+    class LimitsRequest(BaseModel):
+        max_attempts: int = Field(ge=1, le=50)   # takes per segment
+        budget: int = Field(ge=1, le=1000)       # Muse generations (videos + clean frames) for the whole project
+
     @app.post('/admin/cover')
     async def create(file: UploadFile = File(...), name: str = Form(default=''), _=Depends(member)):
         ext = Path(file.filename or '').suffix.lower()
@@ -634,7 +751,16 @@ def install(g):
 
     @app.get('/admin/cover/{pid}')
     def get_project(pid: str, _=Depends(member)):
+        check_takes(pid)
         return view(load(pid))
+
+    @app.patch('/admin/cover/{pid}/limits')
+    def set_limits(pid: str, req: LimitsRequest, _=Depends(member)):
+        with lock:
+            p = load(pid)
+            p['limits'] = req.model_dump()
+            save(p)
+        return view(p)
 
     @app.delete('/admin/cover/{pid}')
     def delete_project(pid: str, _=Depends(member)):
@@ -741,6 +867,7 @@ def install(g):
         seg = seg_of(p, i)
         if not seg.get('image_prompt', '').strip():
             raise HTTPException(400, 'Chưa có prompt ảnh khung đầu sạch')
+        spend(p, 1)
         refs, lines = cast_refs(p)
         res = g['create_image_task'](g['ImageRequest'](
             prompt=seg['image_prompt'], size=f'{target_size(p["info"])[0]}x{target_size(p["info"])[1]}',
@@ -750,6 +877,7 @@ def install(g):
         tid = json.loads(res.body)['id']
         with lock:
             p = load(pid)
+            p['used'] = used(p) + 1
             seg_of(p, i).update(clean={'task_id': tid, 'at': int(time.time()), 'cast': [c['name'] for c in lines]})
             save(p)
         return view(p)
@@ -789,8 +917,9 @@ def install(g):
         with lock:
             p = load(pid)
             s = p['segments'][i]
+            p['used'] = used(p) + 1  # before the append: a legacy count is derived from the attempts
             s['attempts'].append({'task_id': res['id'], 'prompt': prompt, 'at': int(time.time()), 'frame': source,
-                                  'cast': [c['name'] for c in lines]})
+                                  'frame_file': str(frame), 'cast': [c['name'] for c in lines]})
             s.pop('waiting_chain', None)
             s.pop('chain_error', None)
             save(p)
@@ -829,6 +958,12 @@ def install(g):
         p = load(pid)
         idx = sorted(set(req.indexes if req.indexes is not None else range(len(p['segments']))))
         d = pdir(pid)
+        cap = limits(p)['max_attempts']
+        for i in idx:
+            if len(seg_of(p, i)['attempts']) >= cap:
+                raise HTTPException(400, f'Đoạn {i + 1} đã tạo {len(p["segments"][i]["attempts"])} lần (giới hạn {cap}). '
+                                         'Sửa prompt hoặc tăng giới hạn')
+        spend(p, len(idx))
         now, later = [], []
         for i in idx:
             seg = seg_of(p, i)

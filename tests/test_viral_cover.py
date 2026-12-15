@@ -310,3 +310,50 @@ def test_product_library_and_cover_cast_references(tmp_path):
 
     c.delete(f'/admin/products/{prod["id"]}')  # deleted library item is skipped, not an error
     assert [x['name'] for x in c.get(f'/admin/cover/{pid}').json()['cast_lines']] == ['Lan']
+
+
+@needs_ff
+def test_clip_check_flags_black_freeze_short_and_jump(tmp_path):
+    bad, good = tmp_path / 'bad.mp4', tmp_path / 'good.mp4'
+    subprocess.run([FF, '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=black:s=720x1280:d=1:r=24',
+                    '-f', 'lavfi', '-i', 'color=red:s=720x1280:d=3:r=24', '-f', 'lavfi', '-i', 'testsrc2=s=720x1280:d=2:r=24',
+                    '-filter_complex', '[0][1][2]concat=n=3:v=1', '-pix_fmt', 'yuv420p', str(bad)], check=True)
+    subprocess.run([FF, '-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=s=720x1280:d=10:r=24', '-pix_fmt', 'yuv420p',
+                    str(good)], check=True)
+    rep = vc.check_clip(FF, bad, 8.0, (720, 1280))
+    assert not rep['ok'] and (rep['black'], rep['freeze'], rep['duration']) == (1.0, 3.0, 6.0)
+    assert any('ngắn hơn' in x for x in rep['issues']) and any('màn đen' in x for x in rep['issues'])
+    assert any('đứng hình' in x for x in rep['issues'])
+
+    same, other = tmp_path / 'same.jpg', tmp_path / 'other.jpg'
+    subprocess.run([FF, '-v', 'error', '-y', '-i', str(good), '-frames:v', '1', str(same)], check=True)
+    subprocess.run([FF, '-v', 'error', '-y', '-f', 'lavfi', '-i', 'smptebars=s=720x1280', '-frames:v', '1', str(other)], check=True)
+    assert vc.check_clip(FF, good, 9.94, (720, 1280), same, chained=True)['ok']
+    jump = vc.check_clip(FF, good, 9.94, (720, 1280), other, chained=True)
+    assert jump['start_match'] < vc.CHAIN_MATCH and any('chỗ nối' in x for x in jump['issues'])
+    assert vc.check_clip(FF, good, 9.94, (720, 1280), other)['ok']  # a fresh start frame may differ: no jump to show
+    assert 'sai tỉ lệ' in vc.check_clip(FF, good, 9.94, (1280, 720))['issues'][0]
+
+
+@needs_ff
+def test_retry_cap_budget_and_take_checks(tmp_path):
+    c, calls = make_client(tmp_path)
+    src = tmp_path / 'in.mp4'
+    make_source(src)
+    pid = c.post('/admin/cover', files={'file': ('in.mp4', src.read_bytes(), 'video/mp4')}).json()['id']
+    for i in range(2):
+        c.post(f'/admin/cover/{pid}/segments/{i}/write', json={})
+    p = c.patch(f'/admin/cover/{pid}/limits', json={'max_attempts': 1, 'budget': 3}).json()
+    assert p['limits'] == {'max_attempts': 1, 'budget': 3} and p['used'] == 0
+
+    assert c.post(f'/admin/cover/{pid}/generate', json={'indexes': [0]}).json()['used'] == 1
+    r = c.post(f'/admin/cover/{pid}/generate', json={'indexes': [0]})
+    assert r.status_code == 400 and 'giới hạn 1' in r.json()['detail'] and len(calls['videos']) == 1
+    c.post(f'/admin/cover/{pid}/generate', json={'indexes': [1]})
+    c.patch(f'/admin/cover/{pid}/limits', json={'max_attempts': 5, 'budget': 3})
+    r = c.post(f'/admin/cover/{pid}/generate', json={})  # 2 more would make 4 > 3
+    assert r.status_code == 400 and 'Hết ngân sách' in r.json()['detail'] and len(calls['videos']) == 2
+
+    a = c.get(f'/admin/cover/{pid}').json()['segments'][0]['attempts'][0]
+    assert abs(a['check']['duration'] - 12) < 0.2 and any('độ phân giải thấp' in x for x in a['check']['issues'])
+    assert a['check']['start_match'] > 0.9  # take starts like the source first frame (same test pattern)
