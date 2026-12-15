@@ -18,6 +18,7 @@ const NAV: NavItem[] = [
   { href: "/playground", label: "Tạo ảnh / video", minRole: "viewer" },
   { href: "/tasks", label: "Tác vụ", minRole: "viewer" },
   { href: "/library", label: "Thư viện", minRole: "viewer" },
+  { href: "/script", label: "Kịch bản", minRole: "member" },
   { href: "/batch", label: "Excel / TXT", minRole: "member" },
   { href: "/accounts", label: "Tài khoản", minRole: "viewer" },
   { href: "/accounts/add", label: "Thêm tài khoản", minRole: "member" },

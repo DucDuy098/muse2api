@@ -61,7 +61,13 @@ export interface MediaItem {
   kind: "image" | "video";
   prompt?: string;
   account_label?: string;
+  dialogue?: string;
 }
+
+export interface ScriptLine { speaker: string; line: string }
+export interface ScriptScene { visual: string; characters: string[]; dialogue: ScriptLine[]; camera: string }
+export interface ScriptCharacter { name: string; look: string }
+export interface ScriptPlan { characters: ScriptCharacter[]; scenes: ScriptScene[] }
 
 export interface FilmJob {
   id: string;

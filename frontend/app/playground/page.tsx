@@ -18,24 +18,11 @@ import {
 import { api, ApiError } from "@/lib/api";
 import { useTaskStream } from "@/lib/useTaskStream";
 import type { Account } from "@/lib/types";
+import { filesToDataUrls } from "@/lib/utils";
 
 const IMAGE_SIZES = ["1:1", "16:9", "9:16", "4:3", "3:4"];
 const VIDEO_SIZES = ["16:9", "9:16", "1:1"];
 const MAX_REFERENCE_IMAGES = 8;
-
-function filesToDataUrls(files: FileList): Promise<string[]> {
-  return Promise.all(
-    Array.from(files).map(
-      (file) =>
-        new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(reader.result as string);
-          reader.onerror = reject;
-          reader.readAsDataURL(file);
-        })
-    )
-  );
-}
 
 export default function PlaygroundPage() {
   const [accounts, setAccounts] = useState<Account[]>([]);

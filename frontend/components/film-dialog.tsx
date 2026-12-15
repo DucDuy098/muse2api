@@ -25,7 +25,7 @@ export function FilmDialog({ items, onClose, onDone }: {
   onDone: (job: FilmJob) => void;
 }) {
   const [scenes, setScenes] = useState<SceneDraft[]>(() =>
-    items.map((item) => ({ item, text: "", trimStart: 0, trimEnd: 0 })));
+    items.map((item) => ({ item, text: item.dialogue ?? "", trimStart: 0, trimEnd: 0 })));
   const [crossfade, setCrossfade] = useState(true);
   const [mode, setMode] = useState<SubtitleMode>("burn");
   const [srt, setSrt] = useState<{ name: string; text: string } | null>(null);

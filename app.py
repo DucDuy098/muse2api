@@ -1982,7 +1982,8 @@ def admin_media(account_id: str|None=None,_=Depends(webauth.require_role("viewer
         if filename and filename not in by_name:by_name[filename]=task
     for item in items:
         task=by_name.get(item['name']) or globals().get('_media_prompt_catalog',{}).get(item['name'],{})
-        item.update(prompt=task.get('prompt',''),api_prompt=task.get('api_prompt',''),task_id=task.get('id'),account_id=task.get('account'),account_label=(store.get_account(task.get('account')) or {}).get('label',task.get('account') or 'Chưa phân loại'))
+        item.update(prompt=task.get('prompt',''),api_prompt=task.get('api_prompt',''),task_id=task.get('id'),
+                    dialogue=globals().get('_batch_dialogue_for_task',lambda t:'')(task.get('id')) if task.get('id') else '',account_id=task.get('account'),account_label=(store.get_account(task.get('account')) or {}).get('label',task.get('account') or 'Chưa phân loại'))
         if item.get('account_id'):
             from account_media import index_result
             index_result(d,{'filename':item['name']},item['account_id'])
@@ -2593,6 +2594,9 @@ _install_studio_chat(globals())
 
 from generation_sequence import install as _install_generation_sequence
 _install_generation_sequence(globals())
+
+from script_scenes import install as _install_script_scenes
+_install_script_scenes(globals())
 
 from film_merge import install as _install_film_merge
 _install_film_merge(globals())

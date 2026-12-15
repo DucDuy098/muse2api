@@ -123,8 +123,12 @@ def install(g):
         return {'prompts':prompts}
     @app.post('/v1/batches')
     async def create(request:Request,_=Depends(auth)):
-        d=await request.json(); prompts=d.get('prompts',[])
+        return create_from(await request.json())
+    def create_from(d):
+        prompts=d.get('prompts',[])
         if not isinstance(prompts,list) or not 1<=len(prompts)<=500 or any(not isinstance(x,str) or not x.strip() or len(x)>30000 for x in prompts): raise HTTPException(400,'Cần 1–500 prompt hợp lệ')
+        dialogues=d.get('dialogues')
+        if dialogues is not None and (not isinstance(dialogues,list) or len(dialogues)!=len(prompts) or any(not isinstance(x,str) or len(x)>5000 for x in dialogues)): raise HTTPException(400,'Lời thoại phải khớp số prompt')
         if d.get('kind') not in ('image','video'): raise HTTPException(400,'Loại không hợp lệ')
         try: concurrency=int(d.get('concurrency',1)); duration=int(d.get('duration',10))
         except (ValueError,TypeError): raise HTTPException(400,'Thông số không hợp lệ')
@@ -148,10 +152,18 @@ def install(g):
         with lock:
             if any(b.get('account_id')==account and any(r['status'] in ('queued','submitting','running') for r in b['items']) for b in batches.values()): raise HTTPException(409,'Tài khoản này đang có lô chưa xong. Chọn tài khoản khác hoặc hoàn tất/dừng lô cũ.')
             bid='batch_'+uuid.uuid4().hex
-            batches[bid]={'id':bid,'created_at':time.time(),'kind':d['kind'],'size':size,'duration':duration,'concurrency':concurrency,'items':[{'index':i+1,'prompt':x.strip(),'status':'queued'} for i,x in enumerate(prompts)]}
+            batches[bid]={'id':bid,'created_at':time.time(),'kind':d['kind'],'size':size,'duration':duration,'concurrency':concurrency,'items':[{'index':i+1,'prompt':x.strip(),'status':'queued',**({'dialogue':dialogues[i]} if dialogues else {})} for i,x in enumerate(prompts)]}
             batches[bid].update(account_id=account,reference_files=documents,reference_images=references,reference_roles=roles,generation_mode=mode,prompt_language=lang,continuity_notes=notes); save()
         start_worker(bid)
         return {'id':bid}
+    g['create_batch']=create_from
+    def dialogue_for_task(tid):
+        with lock:
+            for b in batches.values():
+                for r in b['items']:
+                    if r.get('dialogue') and (r.get('task_id')==tid or any(a.get('task_id')==tid for a in r.get('previous_attempts',[]))): return r['dialogue']
+        return ''
+    g['_batch_dialogue_for_task']=dialogue_for_task
     @app.get('/v1/batches')
     def listing(_=Depends(auth)):
         with lock:
@@ -172,7 +184,7 @@ def install(g):
                 failed=[r for r in b['items'] if r['status']=='failed']
                 if not failed:raise HTTPException(409,'Không có prompt lỗi')
                 clone=copy.deepcopy(b);newid='batch_'+uuid.uuid4().hex
-                clone.update(id=newid,account_id=account_id,generation_mode='independent',concurrency=1,created_at=time.time(),paused=False,pause_reason='',copied_from=bid,items=[{'index':i+1,'prompt':r['prompt'],'status':'queued'} for i,r in enumerate(failed)])
+                clone.update(id=newid,account_id=account_id,generation_mode='independent',concurrency=1,created_at=time.time(),paused=False,pause_reason='',copied_from=bid,items=[{'index':i+1,'prompt':r['prompt'],'status':'queued',**({'dialogue':r['dialogue']} if r.get('dialogue') else {})} for i,r in enumerate(failed)])
                 batches[newid]=clone;save();start_worker(newid)
                 return {'ok':True,'id':newid}
             if action=='retry-failed':
