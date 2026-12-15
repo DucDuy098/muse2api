@@ -340,7 +340,7 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
 
 
 def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
-                     timeout: int, account_id: str | None):
+                     timeout: int, account_id: str | None, images: list[str] | None = None):
     """在独立线程中执行 chat_stream 并持有 GEN_LOCK，通过 Queue 往外吐。
     无论下游客户端何时断连、异常或超时，stop_event + finally 块保证 100% 立即释放 GEN_LOCK，绝不死锁。
     若首字前遇到单账号 VM 卡死或会话异常，自动切换下一个健康账号重试一次。"""
@@ -392,7 +392,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         engine.start()
                         for chunk in engine.chat_stream(
                             cur_cookies, prompt, cur_exp, timeout,
-                            account_id=cur_id, stop_event=stop_event
+                            account_id=cur_id, stop_event=stop_event, images=images
                         ):
                             yielded = True
                             q.put(("data", chunk))
@@ -2616,6 +2616,9 @@ _install_script_scenes(globals())
 
 from film_merge import install as _install_film_merge
 _install_film_merge(globals())
+
+from viral_cover import install as _install_viral_cover
+_install_viral_cover(globals())
 
 from task_tools import install as _install_task_tools
 _install_task_tools(globals())

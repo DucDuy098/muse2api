@@ -1005,7 +1005,7 @@ class MuseEngine:
 
     def chat_stream(self, cookies: dict, prompt: str, expires: dict | None = None,
                     timeout: int | None = None, account_id: str | None = None,
-                    stop_event=None, thread_url=None, on_result=None):
+                    stop_event=None, thread_url=None, on_result=None, images=None):
         """Read replaceable DOM snapshots; publish only the completed response.
 
         Muse may revise earlier text or insert options below it while generating.
@@ -1039,6 +1039,8 @@ class MuseEngine:
                 raise MuseGenerationError("Muse không mở đúng hội thoại cũ; tin nhắn mới chưa được gửi")
         else:
             self.reset_thread(for_chat=on_result is None)
+        if images:
+            self._attach_image(images)  # vision chat: frames/contact sheets the reply must read
         baseline_media = {a.get(k) for a in self.attachments() for k in ("src", "vSrc", "iSrc") if a.get(k)} if on_result else set()
         base_agent, base_text, _ = self._poll_chat()
         if self._send(prompt) not in ("clicked", "enter-sent"):

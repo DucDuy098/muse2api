@@ -1,0 +1,730 @@
+"""Cover Viral: measure a reference video with ffmpeg (no guessing), let Muse read the frames and
+write a tiered image-to-video prompt per <=10s segment, generate each segment from its source
+first frame, then assemble the clips back to the source timing.
+
+Method follows the 4 steps: machine-measured numbers -> read 10% grid coordinates and flaws ->
+pick the prompt tier by shot type -> avoid Muse's known limits (10s cap, ASCII file names,
+explicit sound layer, 720p/24fps ceiling)."""
+import asyncio
+import base64
+import json
+import math
+import re
+import shutil
+import subprocess
+import threading
+import time
+import uuid
+from array import array
+from pathlib import Path
+
+MAX_UPLOAD = 300 * 1024 * 1024
+MAX_DURATION = 90.0
+MAX_SEG = 10.0
+MIN_SEG = 2.0
+CUT_SCORE = 0.3          # ffmpeg scene score that counts as a hard cut
+STRONG_MOTION = 0.02     # ponytail: mean scene score above this guesses "strong motion"; user can override per segment
+SHEET_FPS = 2
+VIDEO_EXTS = {'.mp4', '.mov', '.webm', '.m4v'}
+TIERS = ('micro', 'strong')
+VAGUE_WORDS = ('cao cấp', 'sang trọng', 'tuyệt đẹp', 'điện ảnh', 'đầy cảm xúc', 'mượt mà', 'siêu thực', '8k',
+               'đẹp lung linh', 'ấn tượng', 'cinematic', 'stunning', 'breathtaking', 'masterpiece', 'ultra realistic',
+               'hyper realistic', 'beautiful', 'amazing', 'epic', 'high quality')
+FILE_RE = re.compile(r'^[a-z0-9_]+\.(jpg|png|mp4|mov|webm|m4v)$')
+PID_RE = re.compile(r'^[a-f0-9]{12}$')
+
+
+# ---------------- measuring ----------------
+
+def run(ff, args, binary=False):
+    out = subprocess.run([ff, '-hide_banner', '-nostdin', '-v', 'error', *args], capture_output=True)
+    if out.returncode != 0:
+        tail = [x for x in out.stderr.decode('utf-8', 'replace').splitlines() if x.strip()][-1:] or ['ffmpeg lỗi']
+        raise RuntimeError('ffmpeg: ' + tail[0])
+    return out.stdout if binary else out.stdout.decode('utf-8', 'replace')
+
+
+def parse_info(err):
+    """Read `ffmpeg -i` banner: real size (after rotation), fps, exact duration, streams."""
+    dur = re.search(r'Duration: (\d+):(\d+):(\d+(?:\.\d+)?)', err)
+    video = re.search(r'Stream #\S+.*?Video: (\w+).*?, (\d{2,5})x(\d{2,5})[^\n]*', err)
+    if not dur or not video:
+        raise ValueError('Không đọc được video (file hỏng hoặc không có hình)')
+    h, m, s = dur.groups()
+    width, height = int(video.group(2)), int(video.group(3))
+    fps = re.search(r'(\d+(?:\.\d+)?) fps', video.group(0))
+    rot = re.search(r'rotation of (-?\d+(?:\.\d+)?) degrees', err)
+    rotation = round(float(rot.group(1))) if rot else 0
+    if abs(rotation) % 180 == 90:  # ffmpeg autorotates on decode; report what the viewer sees
+        width, height = height, width
+    audio = re.search(r'Stream #\S+.*?Audio: (\w+)', err)
+    return {'duration': round(int(h) * 3600 + int(m) * 60 + float(s), 3), 'width': width, 'height': height,
+            'fps': float(fps.group(1)) if fps else None, 'video_codec': video.group(1),
+            'has_audio': bool(audio), 'audio_codec': audio.group(1) if audio else None, 'rotation': rotation}
+
+
+def probe_info(ff, path):
+    err = subprocess.run([ff, '-hide_banner', '-nostdin', '-i', str(path)], capture_output=True,
+                         text=True, encoding='utf-8', errors='replace').stderr
+    return parse_info(err)
+
+
+def parse_scene_scores(text):
+    """`metadata=print` output -> [(t, score)] per frame."""
+    out, t = [], None
+    for line in text.splitlines():
+        m = re.search(r'pts_time:(-?[\d.]+)', line)
+        if m:
+            t = float(m.group(1))
+            continue
+        m = re.search(r'lavfi\.scene_score=([\d.]+)', line)
+        if m and t is not None:
+            out.append((t, float(m.group(1))))
+            t = None
+    return out
+
+
+def scene_scores(ff, path):
+    proc = subprocess.run([ff, '-hide_banner', '-nostdin', '-i', str(path), '-an', '-vf',
+                           "scale=320:-2,select='gte(scene\\,0)',metadata=print", '-f', 'null', '-'],
+                          capture_output=True, text=True, encoding='utf-8', errors='replace')
+    return parse_scene_scores(proc.stderr)
+
+
+def detect_cuts(scores, threshold=CUT_SCORE, min_gap=0.5):
+    cuts = []
+    for t, s in scores:
+        if s >= threshold and t > 0.2 and (not cuts or t - cuts[-1] >= min_gap):
+            cuts.append(round(t, 2))
+    return cuts
+
+
+def motion_level(scores, start=0.0, end=math.inf):
+    """Mean frame-difference score inside [start, end), hard cuts excluded."""
+    vals = [s for t, s in scores if start <= t < end and s < CUT_SCORE]
+    return round(sum(vals) / len(vals), 4) if vals else 0.0
+
+
+def analyze_audio(pcm, rate=16000, hop=0.01, limit=MAX_DURATION):
+    """Energy envelope from 16 kHz mono s16le: silence, tempo estimate, strong onset peaks (dB rise)."""
+    a = array('h')
+    a.frombytes(pcm[:min(len(pcm), int(limit * rate) * 2) // 2 * 2])
+    step = int(rate * hop)
+    env = []
+    for i in range(0, len(a) - step + 1, step):
+        e = sum(x * x for x in a[i:i + step]) / step
+        env.append(10 * math.log10(e / 32768 ** 2 + 1e-10))
+    if not env or max(env) < -50:
+        return {'silent': True, 'bpm': None, 'beat': None, 'peaks': [], 'mean_db': round(sum(env) / len(env), 1) if env else None}
+    floor = max(env) - 45
+    onset = [0.0] + [max(0.0, env[i] - env[i - 1]) if env[i] > floor else 0.0 for i in range(1, len(env))]
+    bpm = None
+    lo, hi = round(60 / 180 / hop), round(60 / 60 / hop)
+    if len(onset) > hi * 3:
+        ac = {lag: sum(onset[i] * onset[i + lag] for i in range(len(onset) - lag)) / (len(onset) - lag)
+              for lag in range(lo - 1, hi + 2)}
+        best = max(range(lo, hi + 1), key=lambda lag: ac[lag])
+        mean = sum(ac[lag] for lag in range(lo, hi + 1)) / (hi - lo + 1)
+        if mean > 0 and ac[best] / mean >= 1.3:
+            y0, y1, y2 = ac[best - 1], ac[best], ac[best + 1]
+            den = y0 - 2 * y1 + y2
+            lag = best + (0.5 * (y0 - y2) / den if den else 0)  # parabolic peak for a fractional lag
+            bpm = round(60 / (lag * hop), 1)
+    env = [max(v, floor) for v in env]  # rise is measured against the audible floor, not digital silence
+    prefix = [0.0]
+    for v in env:
+        prefix.append(prefix[-1] + v)
+    win = int(0.5 / hop)
+    cand = []
+    for i in range(win, len(env)):
+        rise = env[i] - (prefix[i] - prefix[i - win]) / win
+        if rise > 6 and env[i] >= max(env[max(0, i - 10):i + 11]):
+            cand.append((rise, i))
+    peaks = []
+    for rise, i in sorted(cand, reverse=True):
+        if all(abs(i - j) * hop >= 0.25 for _, j in peaks):
+            peaks.append((rise, i))
+        if len(peaks) >= 12:
+            break
+    return {'silent': False, 'bpm': bpm, 'beat': round(60 / bpm, 3) if bpm else None,
+            'peaks': [{'t': round(i * hop, 2), 'db': round(r, 1)} for r, i in sorted(peaks, key=lambda p: p[1])],
+            'mean_db': round(sum(env) / len(env), 1)}
+
+
+def plan_segments(duration, cuts, max_len=MAX_SEG):
+    """Split into <=10s parts, preferring the original cut points; a long single shot is split evenly
+    and its later parts are marked `continues` so the prompt carries the subject lock over."""
+    segs, start = [], 0.0
+    while duration - start > max_len + 1e-6:
+        inside = [c for c in cuts if start + MIN_SEG <= c <= start + max_len]
+        if inside:
+            end, cont = inside[-1], False
+        else:
+            n = math.ceil((duration - start) / max_len)
+            end, cont = start + (duration - start) / n, True
+        segs.append({'start': round(start, 2), 'end': round(end, 2), 'cut_after': not cont})
+        start = end
+    segs.append({'start': round(start, 2), 'end': round(duration, 2), 'cut_after': True})
+    return [{'start': s['start'], 'end': s['end'], 'continues': i > 0 and not segs[i - 1]['cut_after']}
+            for i, s in enumerate(segs)]
+
+
+def guess_tier(scores, cuts, seg):
+    has_cut = any(seg['start'] < c < seg['end'] for c in cuts)
+    return 'strong' if has_cut or motion_level(scores, seg['start'], seg['end']) > STRONG_MOTION else 'micro'
+
+
+def extract_frames(ff, src, out_dir):
+    run(ff, ['-i', str(src), '-vf', f'fps={SHEET_FPS},scale=360:-2', '-q:v', '5', str(out_dir / 'f_%04d.jpg')])
+    names = sorted(p.name for p in out_dir.glob('f_*.jpg'))
+    return [{'name': n, 't': round(k / SHEET_FPS, 2)} for k, n in enumerate(names)]
+
+
+def segment_sheet(ff, src, out, start, length):
+    n = max(1, math.ceil(length * SHEET_FPS))
+    cols = min(5, n)
+    rows = math.ceil(n / cols)
+    run(ff, ['-ss', f'{start:.3f}', '-t', f'{length:.3f}', '-i', str(src), '-vf',
+             f'fps={SHEET_FPS},scale=240:-2,tile={cols}x{rows}', '-frames:v', '1', '-q:v', '4', '-y', str(out)])
+
+
+def first_frame(ff, src, out_dir, i, t):
+    """Full-res clean first frame (ASCII name, JPEG) + a 10% grid copy for reading coordinates."""
+    run(ff, ['-ss', f'{t:.3f}', '-i', str(src), '-frames:v', '1', '-q:v', '2', '-y', str(out_dir / f'first_{i}.jpg')])
+    run(ff, ['-ss', f'{t:.3f}', '-i', str(src), '-frames:v', '1', '-q:v', '3', '-vf',
+             'scale=720:-2,drawgrid=w=iw/10:h=ih/10:t=2:c=red@0.7', '-y', str(out_dir / f'grid_{i}.jpg')])
+
+
+def analyze(ff, src, out_dir):
+    info = probe_info(ff, src)
+    if info['duration'] > MAX_DURATION:
+        raise ValueError(f'Video dài {info["duration"]:.1f}s; tối đa {MAX_DURATION:.0f}s. Cắt ngắn rồi tải lại')
+    if info['duration'] < 1:
+        raise ValueError('Video quá ngắn')
+    scores = scene_scores(ff, src)
+    cuts = detect_cuts(scores)
+    audio = None
+    if info['has_audio']:
+        audio = analyze_audio(run(ff, ['-i', str(src), '-vn', '-ac', '1', '-ar', '16000', '-f', 's16le', 'pipe:1'], binary=True))
+    frames = extract_frames(ff, src, out_dir)
+    segments = []
+    for i, seg in enumerate(plan_segments(info['duration'], cuts)):
+        tier = guess_tier(scores, cuts, seg)
+        seg.update(tier=tier, tier_guess=tier, motion=motion_level(scores, seg['start'], seg['end']),
+                   frame_t=round(min(seg['start'] + 0.04, seg['end'] - 0.05), 3),
+                   notes='', prompt='', image_prompt='', warnings='', attempts=[], clean=None, use_clean=False)
+        segment_sheet(ff, src, out_dir / f'sheet_{i}.jpg', seg['start'], seg['end'] - seg['start'])
+        first_frame(ff, src, out_dir, i, seg['frame_t'])
+        segments.append(seg)
+    return {'info': info, 'cuts': cuts, 'motion': motion_level(scores), 'audio': audio,
+            'frames': frames, 'segments': segments}
+
+
+# ---------------- prompts ----------------
+
+MICRO_TEMPLATE = """Mẫu "vi sinh lý" (cận cảnh, selfie, một cú máy liền, cảm xúc vi mô). Prompt dài khoảng 400–900 từ, gồm các mục:
+【Thông số】Video dài đúng {L} giây, tỷ lệ {ratio}, 24fps, một cú máy liền, tốc độ thực 1x. Ảnh đính kèm là khung hình giây 0: giữ đúng cốt mặt, trang điểm, tóc, trang phục, bố cục, phơi sáng và lớp nền. Mọi trái/phải theo góc nhìn người xem.
+【Bố cục và máy quay】Máy cố định trên giá / cầm tay trôi nhẹ theo nhịp thở; không cắt cảnh, không zoom số. Neo bố cục bằng toạ độ lưới: đỉnh đầu ở X% chiều cao, đường nối hai mắt Y1–Y2%, mắt trái/phải ở X1%/X2% chiều rộng, vai ở S%. Nếu khung hình đổi cỡ, ghi rõ giây nào, do máy dịch chuyển hay người tự nghiêng tới/lùi.
+【Chủ thể và mỏ neo】Độ tuổi trưởng thành, khuôn mặt, mắt, mũi, môi, da có lỗ chân lông thật và hạt nhiễu vùng tối, cấm da nhựa. 2–3 chi tiết nhỏ không đổi suốt video (dây áo, nốt ruồi, dây chuyền...).
+【Cảnh, ánh sáng, khuyết điểm ống kính thật】Lớp tiền/trung/hậu cảnh, hướng và nhiệt độ màu nguồn sáng (K), nơi rơi highlight và bóng, hạt nhiễu ISO điện thoại, nhòe chuyển động nhẹ khi cử động nhanh.
+【Dòng thời gian vi động tác】0.00–t1 / t1–t2 / ... / –{L} giây. Quay đầu theo thứ tự: nhãn cầu đi trước, mí mắt chậm nửa nhịp, đầu xoay theo, vai cổ nhấc nhẹ, tóc và vạt áo trễ nửa nhịp. Chớp mắt không đều. Thở làm ngực/vai nhấp nhô nhẹ.
+【Âm thanh】Nền môi trường + tiếng thở/foley đúng giây + nhạc nền cụ thể hoặc ghi rõ "không nhạc"; không thoại thì ghi "không lời thoại, không nhép miệng".
+【Cấm】đổi mặt, lệch tỉ lệ ngũ quan, làm mịn da quá mức, da sáp, thừa ngón tay, mất mỏ neo, cắt cảnh đột ngột, zoom số, slow-motion, chữ, phụ đề, watermark, logo, viền."""
+
+STRONG_TEMPLATE = """Mẫu "động từ mạnh" (toàn thân, nhảy, nhiều cú máy, đổi trang phục, đoạn nối). Prompt dài khoảng 200–500 từ, dồn trọng lượng vào chuyển động cơ thể và nhịp cắt, KHÔNG tả lỗ chân lông:
+【Thông số】Video dài đúng {L} giây, tỷ lệ {ratio}, 24fps, {{máy cố định toàn thân / đoạn ngắn nhiều cú máy theo nhịp}}. Ảnh đính kèm là khung hình giây 0, giữ nhân vật, trang phục, máy quay và bối cảnh. Trái/phải theo góc nhìn người xem.
+【Chủ thể và khoá cố định】Ngoại hình, tóc, form và chất liệu trang phục, 2 mỏ neo nhỏ. (Đoạn nối: mục này phải chép nguyên văn từ đoạn trước.)
+【Cảnh và ánh sáng】Địa điểm, nền gọn, hướng/nhiệt độ màu đèn chính, hạt nhiễu điện thoại, nhòe chuyển động nhẹ; cấm ánh sáng studio chỉnh sửa.
+【Máy quay và dựng】Một cú máy liền, hoặc cắt cứng đúng giây X.XX sang cận; khung toàn thân phải có cả đỉnh đầu và bàn chân, không cắt chân; tốc độ thực 1x không slow-motion.
+【Dòng thời gian theo nhịp】Mỗi mốc ghi trọng tâm dịch chuyển, quỹ đạo tay/hông/bước chân, điểm dừng gọn, xoay người/hất tóc, quán tính khi dừng, vạt áo và tóc chuyển động theo; khớp mốc với đỉnh âm thanh đã đo.
+【Âm thanh】Nền môi trường + tiếng bước chân/click đúng giây + thể loại nhạc và BPM đã đo; không lời thoại.
+【Cấm】đổi mặt, thừa ngón tay, xuyên chi thể, trượt chân, cắt đầu/chân, đạo cụ dịch chuyển tức thời, bóng phản chiếu nhân bản trong gương, trang phục biến dạng, làm mịn da quá mức, slow-motion, chữ, phụ đề, watermark, logo."""
+
+LANG = {'vi': 'tiếng Việt', 'en': 'tiếng Anh (English)'}
+
+
+def ratio_text(info):
+    w, h = info['width'], info['height']
+    g = math.gcd(w, h) or 1
+    named = {(9, 16): '9:16 dọc', (16, 9): '16:9 ngang', (1, 1): '1:1 vuông', (3, 4): '3:4 dọc', (4, 3): '4:3 ngang'}
+    r = (w // g, h // g)
+    return named.get(r) or (f'{w}:{h} ({"dọc" if h > w else "ngang"})')
+
+
+def _audio_lines(audio, start, end):
+    if audio is None:
+        return 'Video gốc không có tiếng. Vẫn phải viết rõ lớp âm thanh (tiếng nền hoặc "không nhạc").'
+    if audio['silent']:
+        return 'Âm thanh gần như im lặng (chỉ tiếng nền nhỏ).'
+    parts = []
+    if audio.get('bpm'):
+        parts.append(f'Nhịp ước lượng {audio["bpm"]} BPM, mỗi nhịp {audio["beat"]} giây')
+    else:
+        parts.append('Không đo được nhịp đều (có thể là lời nói hoặc tiếng nền)')
+    peaks = [p for p in audio.get('peaks', []) if start <= p['t'] < end]
+    if peaks:
+        parts.append('đỉnh âm mạnh tại ' + ', '.join(f'giây {p["t"] - start:.2f} (+{p["db"]} dB)' for p in peaks)
+                     + ' tính từ đầu đoạn')
+    return '; '.join(parts) + '. Không dùng lại bài nhạc gốc; viết nhạc/tiếng cùng nhịp.'
+
+
+def cover_prompt(project, i, lang='vi'):
+    seg, info = project['segments'][i], project['info']
+    n, L = len(project['segments']), round(seg['end'] - seg['start'], 2)
+    cuts = [round(c - seg['start'], 2) for c in project['cuts'] if seg['start'] < c < seg['end']]
+    template = (MICRO_TEMPLATE if seg['tier'] == 'micro' else STRONG_TEMPLATE).format(L=L, ratio=ratio_text(info))
+    notes = seg.get('notes', '').strip() or 'Giữ nguyên nhân vật, trang phục, bối cảnh như ảnh khung đầu.'
+    cont = ''
+    if seg.get('continues') and i > 0 and project['segments'][i - 1].get('prompt'):
+        cont = (f'\nĐoạn này nối tiếp đoạn {i} trong CÙNG một cú máy. Mở đầu prompt bằng câu: "Đây là đoạn {i + 1} của video, '
+                f'dài {L} giây, tiếp nối liền mạch đoạn trước: cùng người, trang phục, tóc, bối cảnh và ánh sáng; dòng thời gian '
+                'tính lại từ 0.00." Mục 【Chủ thể】 phải chép NGUYÊN VĂN từ prompt đoạn trước:\n<<<\n'
+                + project['segments'][i - 1]['prompt'][:6000] + '\n>>>\n')
+    return f"""Bạn là kỹ sư prompt cho Muse Video (tạo video từ ảnh khung đầu). Viết prompt tái tạo đoạn {i + 1}/{n} của một video tham chiếu: đúng cấu trúc, bố cục, chuyển động, nhịp, nhưng là nội dung gốc theo yêu cầu người dùng.
+CHỈ trả lời bằng văn bản. KHÔNG tạo ảnh hay video.
+
+Ảnh đính kèm:
+- Ảnh 1: bảng khung hình của đoạn này, {SHEET_FPS} khung/giây, đọc trái→phải rồi trên→dưới; ô thứ k (đếm từ 0) là giây {k_text(seg)} của đoạn.
+- Ảnh 2: khung hình đầu đoạn phủ lưới đỏ, mỗi đường cách 10% chiều rộng/chiều cao; mép trái = 0%, mép trên = 0%.
+
+Số đo bằng máy (dùng đúng các số này, không tự ước lại):
+- Video gốc {info['width']}x{info['height']} ({ratio_text(info)}), {info['fps'] or '?'} fps. Muse xuất tối đa 720p/24fps: viết theo 24fps, không đòi 4K/60fps.
+- Đoạn này: giây {seg['start']:.2f}–{seg['end']:.2f} của video gốc, dài {L} giây. Video cần tạo dài đúng {L} giây.
+- Điểm cắt cảnh trong đoạn (tính từ đầu đoạn): {', '.join(f'giây {c:.2f}' for c in cuts) if cuts else 'không có, một cú máy liền'}.
+- Mức chuyển động đo được: {seg['motion']} ({'cao' if seg['motion'] > STRONG_MOTION else 'thấp'}).
+- Âm thanh: {_audio_lines(project.get('audio'), seg['start'], seg['end'])}
+
+Yêu cầu của người dùng: {notes}
+{cont}
+Quy tắc viết:
+- Đọc toạ độ từ Ảnh 2 và ghi số % vào prompt; ghi rõ máy đứng yên hay di chuyển và chiều di chuyển.
+- Không dùng từ chung chung (cao cấp, tuyệt đẹp, điện ảnh, mượt mà, siêu thực 8K, đầy cảm xúc...). Thay bằng thông số máy quay và vật lý thực thi được: độ sâu trường ảnh, hướng và nhiệt độ màu ánh sáng, trọng tâm cơ thể, tốc độ thực 1x, hạt nhiễu điện thoại, nhòe chuyển động nhẹ.
+- Dòng thời gian liên tục từ 0.00 đến {L} giây, không chồng lấn.
+- Nếu khung đầu có watermark, sticker, chữ dính, viền đen, mắt nhắm hoặc nhòe: ghi vào phần GHI CHÚ và viết prompt ảnh sạch.
+- Prompt video viết bằng {LANG.get(lang, 'tiếng Việt')}.
+
+{template}
+
+Trả lời đúng 3 phần với các dòng phân cách sau, không thêm gì khác:
+===VIDEO===
+(prompt video hoàn chỉnh)
+===IMAGE===
+(prompt tiếng Anh 80–120 từ để tạo lại khung đầu sạch: cùng bố cục, người, bối cảnh, không watermark/sticker/chữ; để trống nếu khung đầu đã sạch)
+===NOTES===
+(ghi chú ngắn tiếng Việt: những gì phát hiện ở khung đầu, rủi ro với Muse như gương lớn, túi nhỏ khi nhảy, thoại dài)"""
+
+
+def k_text(seg):
+    return f'{seg["start"]:.2f} + k×{1 / SHEET_FPS:g} của video gốc (tức k×{1 / SHEET_FPS:g} giây tính từ đầu đoạn)'
+
+
+def revise_prompt(project, i, issue, lang='vi'):
+    seg = project['segments'][i]
+    return f"""Bạn là kỹ sư prompt cho Muse Video. Một video đã tạo từ prompt bên dưới bị lệch so với video gốc.
+CHỈ trả lời bằng văn bản. KHÔNG tạo ảnh hay video.
+Ảnh 1: bảng khung hình video GỐC của đoạn (2 khung/giây, trái→phải, trên→dưới). Ảnh 2: bảng khung hình video ĐÃ TẠO, cùng cách xếp và cùng mốc giây.
+Lỗi người dùng thấy: {issue.strip() or 'chưa mô tả; tự so sánh hai bảng'}
+
+Làm theo thứ tự:
+1. So sánh cùng mốc giây, xác định chiều bị lệch: toạ độ bố cục / máy quay tự dịch chuyển / mỏ neo / biên độ động tác / ánh sáng và da / âm thanh và nhịp.
+2. Chỉ sửa 1–2 mục gây lệch; các mục đã đúng giữ nguyên văn.
+3. Nếu lỗi do giới hạn của Muse (gương lớn nhân bản, túi nhỏ xuyên khi nhảy nhanh, khẩu hình thoại dài), nói rõ nên bỏ yếu tố nào hoặc xử lý hậu kỳ, không cố chồng thêm tính từ.
+Prompt viết bằng {LANG.get(lang, 'tiếng Việt')}.
+
+Prompt cũ:
+<<<
+{seg.get('prompt', '')[:8000]}
+>>>
+
+Trả lời đúng 2 phần:
+===VIDEO===
+(prompt mới hoàn chỉnh, sao chép được ngay)
+===CHANGES===
+(đã sửa câu nào, vì sao; tiếng Việt, ngắn)"""
+
+
+def parse_sections(text, keys=('VIDEO', 'IMAGE', 'NOTES')):
+    text = (text or '').strip()
+    parts = re.split(r'^\s*=+\s*([A-Z]+)\s*=+\s*$', text, flags=re.M)
+    out = {k.lower(): '' for k in keys}
+    if len(parts) == 1:
+        out['video'] = text  # no separators: Muse wrote only the prompt
+    for name, body in zip(parts[1::2], parts[2::2]):
+        if name in keys:
+            out[name.lower()] = body.strip().strip('`').strip()
+    if not out['video']:
+        raise ValueError('Muse không trả về prompt video. Bấm viết lại.')
+    return out
+
+
+def vague_words(prompt):
+    low = (prompt or '').lower()
+    return [w for w in VAGUE_WORDS if re.search(r'(?<!\w)' + re.escape(w) + r'(?!\w)', low)]
+
+
+# ---------------- assembly ----------------
+
+def target_size(info):
+    w, h = info['width'], info['height']
+    return (720, 1280) if h > w else ((1280, 720) if w > h else (720, 720))
+
+
+def assemble(ff, media_dir, src, info, clips, keep_audio):
+    """clips: [(media filename, segment length)]. Trims each generated clip to its source segment length
+    so the cover keeps the original timing (and beat sync when the source audio is kept)."""
+    from film_merge import probe
+    w, h = target_size(info)
+    source_audio = keep_audio and info.get('has_audio')
+    args, filters, idx = ['-y'], [], 0
+    for i, (name, length) in enumerate(clips):
+        path = Path(media_dir) / name
+        dur, has_audio = probe(ff, path)
+        use = min(dur, length)
+        args += ['-t', f'{use:.3f}', '-i', str(path)]
+        filters.append(f'[{idx}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,'
+                       f'setsar=1,fps=24,format=yuv420p,tpad=stop_mode=clone:stop_duration={max(0, length - use):.3f},'
+                       f'setpts=PTS-STARTPTS[v{i}]')
+        idx += 1
+        if source_audio:
+            continue
+        if has_audio:
+            filters.append(f'[{idx - 1}:a]aresample=48000,aformat=channel_layouts=stereo,apad=whole_dur={length:.3f},'
+                           f'atrim=0:{length:.3f},asetpts=PTS-STARTPTS[a{i}]')
+        else:
+            args += ['-f', 'lavfi', '-t', f'{length:.3f}', '-i', 'anullsrc=r=48000:cl=stereo']
+            filters.append(f'[{idx}:a]asetpts=PTS-STARTPTS[a{i}]')
+            idx += 1
+    n = len(clips)
+    if source_audio:
+        filters.append(''.join(f'[v{i}]' for i in range(n)) + f'concat=n={n}:v=1:a=0[vc]')
+        args += ['-i', str(src)]
+        audio_map = f'{idx}:a:0'
+    else:
+        filters.append(''.join(f'[v{i}][a{i}]' for i in range(n)) + f'concat=n={n}:v=1:a=1[vc][ac]')
+        audio_map = '[ac]'
+    name = time.strftime('cover_%Y%m%d_%H%M%S') + '.mp4'
+    args += ['-filter_complex', ';'.join(filters), '-map', '[vc]', '-map', audio_map, '-shortest',
+             '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-c:a', 'aac', '-b:a', '160k',
+             '-movflags', '+faststart', str(Path(media_dir) / name)]
+    run(ff, args)
+    return name
+
+
+# ---------------- API ----------------
+
+def install(g):
+    from fastapi import Depends, File, Form, HTTPException, UploadFile
+    from fastapi.responses import FileResponse
+    from pydantic import BaseModel, Field
+    from film_merge import ffmpeg_exe
+
+    app, store, CFG = g['app'], g['store'], g['CFG']
+    member = g['webauth'].require_role('member')
+    root = Path(CFG.data_dir) / 'cover'
+    lock = threading.RLock()
+
+    def need_ff():
+        ff = ffmpeg_exe()
+        if not ff:
+            raise HTTPException(503, 'Chưa có ffmpeg. Chạy lại 01_CAI_DAT.bat để cài')
+        return ff
+
+    def pdir(pid):
+        if not PID_RE.match(pid or ''):
+            raise HTTPException(404, 'Không tìm thấy dự án')
+        d = root / pid
+        if not (d / 'project.json').is_file():
+            raise HTTPException(404, 'Không tìm thấy dự án')
+        return d
+
+    def load(pid):
+        return json.loads((pdir(pid) / 'project.json').read_text('utf-8'))
+
+    def save(p):
+        d = root / p['id']
+        tmp = d / 'project.tmp'
+        tmp.write_text(json.dumps(p, ensure_ascii=False), encoding='utf-8')
+        tmp.replace(d / 'project.json')
+
+    def seg_of(p, i):
+        if not 0 <= i < len(p['segments']):
+            raise HTTPException(404, 'Không có đoạn này')
+        return p['segments'][i]
+
+    def task_view(tid):
+        t = store.get_task(tid) if tid else None
+        if not t:
+            return {'task_id': tid, 'status': 'missing'}
+        res = t.get('result') or {}
+        return {'task_id': tid, 'status': t['status'], 'progress': t.get('progress'), 'error': t.get('error'),
+                'url': t.get('url'), 'filename': res.get('filename')}
+
+    def view(p):
+        out = json.loads(json.dumps(p))
+        for s in out['segments']:
+            s['attempts'] = [{**a, **task_view(a['task_id'])} for a in s['attempts']]
+            if s.get('clean'):
+                s['clean'] = {**s['clean'], **task_view(s['clean']['task_id'])}
+            s['vague'] = vague_words(s.get('prompt'))
+        return out
+
+    def data_url(path):
+        return 'data:image/jpeg;base64,' + base64.b64encode(Path(path).read_bytes()).decode()
+
+    async def vision_chat(prompt, images):
+        acc = store.pick_account(rotate=True)
+        if not acc:
+            raise HTTPException(400, 'Không có tài khoản khả dụng, hãy nhập cookie trước')
+        stream = g['safe_chat_stream']
+
+        def go():
+            return ''.join(stream(acc['cookies'], prompt, acc.get('cookies_exp'), int(CFG.chat_timeout),
+                                  account_id=acc['id'], images=images))
+        try:
+            return await asyncio.to_thread(go)
+        except Exception as exc:
+            raise HTTPException(502, f'Muse chưa đọc được ảnh hoặc chưa trả lời: {exc}')
+
+    class SegmentPatch(BaseModel):
+        tier: str | None = Field(default=None, pattern='^(micro|strong)$')
+        notes: str | None = Field(default=None, max_length=4000)
+        prompt: str | None = Field(default=None, max_length=20000)
+        image_prompt: str | None = Field(default=None, max_length=4000)
+        use_clean: bool | None = None
+        chosen: str | None = Field(default=None, max_length=100)  # task id of the take used when assembling
+
+    class FrameRequest(BaseModel):
+        t: float
+
+    class WriteRequest(BaseModel):
+        lang: str = Field(default='vi', pattern='^(vi|en)$')
+
+    class ReviseRequest(BaseModel):
+        issue: str = Field(default='', max_length=4000)
+        lang: str = Field(default='vi', pattern='^(vi|en)$')
+
+    class GenerateRequest(BaseModel):
+        indexes: list[int] | None = None
+        account_id: str | None = Field(default=None, max_length=100)
+        lang: str = Field(default='vi', pattern='^(vi|en)$')
+
+    class AssembleRequest(BaseModel):
+        keep_audio: bool = False
+
+    @app.post('/admin/cover')
+    async def create(file: UploadFile = File(...), name: str = Form(default=''), _=Depends(member)):
+        ext = Path(file.filename or '').suffix.lower()
+        if ext not in VIDEO_EXTS:
+            raise HTTPException(400, 'Chỉ nhận video MP4, MOV, WEBM')
+        ff = need_ff()
+        pid = uuid.uuid4().hex[:12]
+        d = root / pid
+        d.mkdir(parents=True)
+        src = d / ('source' + ext)  # ASCII name: Muse rejects non-ASCII uploads with HTTP 400
+        size = 0
+        try:
+            with open(src, 'wb') as fh:
+                while chunk := await file.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > MAX_UPLOAD:
+                        raise HTTPException(413, 'Video tối đa 300 MB')
+                    fh.write(chunk)
+            result = await asyncio.to_thread(analyze, ff, src, d)
+        except HTTPException:
+            shutil.rmtree(d, ignore_errors=True)
+            raise
+        except (ValueError, RuntimeError) as exc:
+            shutil.rmtree(d, ignore_errors=True)
+            raise HTTPException(400, str(exc))
+        p = {'id': pid, 'name': name.strip()[:200] or Path(file.filename or 'video').stem[:200],
+             'created': int(time.time()), 'source': src.name, 'assembly': None, **result}
+        save(p)
+        return view(p)
+
+    @app.get('/admin/cover')
+    def list_projects(_=Depends(member)):
+        out = []
+        for f in root.glob('*/project.json') if root.exists() else []:
+            try:
+                p = json.loads(f.read_text('utf-8'))
+            except ValueError:
+                continue
+            out.append({'id': p['id'], 'name': p['name'], 'created': p['created'],
+                        'duration': p['info']['duration'], 'segments': len(p['segments'])})
+        return sorted(out, key=lambda x: -x['created'])
+
+    @app.get('/admin/cover/{pid}')
+    def get_project(pid: str, _=Depends(member)):
+        return view(load(pid))
+
+    @app.delete('/admin/cover/{pid}')
+    def delete_project(pid: str, _=Depends(member)):
+        shutil.rmtree(pdir(pid), ignore_errors=True)
+        return {'ok': True}
+
+    @app.get('/admin/cover/{pid}/files/{name}')
+    def get_file(pid: str, name: str, _=Depends(member)):
+        if not FILE_RE.match(name):
+            raise HTTPException(404, 'Không có file')
+        f = pdir(pid) / name
+        if not f.is_file():
+            raise HTTPException(404, 'Không có file')
+        return FileResponse(f)
+
+    @app.patch('/admin/cover/{pid}/segments/{i}')
+    def patch_segment(pid: str, i: int, req: SegmentPatch, _=Depends(member)):
+        with lock:
+            p = load(pid)
+            seg_of(p, i).update({k: v for k, v in req.model_dump().items() if v is not None})
+            save(p)
+        return view(p)
+
+    @app.post('/admin/cover/{pid}/segments/{i}/frame')
+    def pick_frame(pid: str, i: int, req: FrameRequest, _=Depends(member)):
+        ff = need_ff()
+        with lock:
+            p = load(pid)
+            seg = seg_of(p, i)
+            if not seg['start'] <= req.t < seg['end']:
+                raise HTTPException(400, f'Chọn khung trong giây {seg["start"]:.2f}–{seg["end"]:.2f}')
+            try:
+                first_frame(ff, pdir(pid) / p['source'], pdir(pid), i, req.t)
+            except RuntimeError as exc:
+                raise HTTPException(400, str(exc))
+            seg.update(frame_t=round(req.t, 3), use_clean=False)
+            save(p)
+        return view(p)
+
+    @app.post('/admin/cover/{pid}/segments/{i}/write')
+    async def write_prompt(pid: str, i: int, req: WriteRequest, _=Depends(member)):
+        p = load(pid)
+        seg_of(p, i)
+        d = pdir(pid)
+        reply = await vision_chat(cover_prompt(p, i, req.lang), [data_url(d / f'sheet_{i}.jpg'), data_url(d / f'grid_{i}.jpg')])
+        try:
+            parts = parse_sections(reply)
+        except ValueError as exc:
+            raise HTTPException(502, str(exc))
+        with lock:
+            p = load(pid)
+            seg_of(p, i).update(prompt=parts['video'], image_prompt=parts['image'], warnings=parts['notes'])
+            save(p)
+        return view(p)
+
+    @app.post('/admin/cover/{pid}/segments/{i}/revise')
+    async def revise(pid: str, i: int, req: ReviseRequest, _=Depends(member)):
+        ff = need_ff()
+        p = load(pid)
+        seg = seg_of(p, i)
+        done = [task_view(a['task_id']) for a in seg['attempts']]
+        done = [a for a in done if a['status'] == 'completed' and a['filename']]
+        if not seg.get('prompt') or not done:
+            raise HTTPException(400, 'Cần có prompt và một video đã tạo xong cho đoạn này')
+        d = pdir(pid)
+        out = d / f'gen_sheet_{i}.jpg'
+        try:
+            await asyncio.to_thread(segment_sheet, ff, Path(CFG.media_dir) / done[-1]['filename'], out, 0,
+                                    seg['end'] - seg['start'])
+        except RuntimeError as exc:
+            raise HTTPException(400, str(exc))
+        reply = await vision_chat(revise_prompt(p, i, req.issue, req.lang), [data_url(d / f'sheet_{i}.jpg'), data_url(out)])
+        try:
+            parts = parse_sections(reply, ('VIDEO', 'CHANGES'))
+        except ValueError as exc:
+            raise HTTPException(502, str(exc))
+        with lock:
+            p = load(pid)
+            seg_of(p, i).update(prompt=parts['video'], warnings=parts['changes'])
+            save(p)
+        return view(p)
+
+    @app.post('/admin/cover/{pid}/segments/{i}/clean')
+    def clean_frame(pid: str, i: int, _=Depends(member)):
+        p = load(pid)
+        seg = seg_of(p, i)
+        if not seg.get('image_prompt', '').strip():
+            raise HTTPException(400, 'Chưa có prompt ảnh khung đầu sạch')
+        res = g['create_image_task'](g['ImageRequest'](
+            prompt=seg['image_prompt'], size=f'{target_size(p["info"])[0]}x{target_size(p["info"])[1]}',
+            reference_images=[data_url(pdir(pid) / f'first_{i}.jpg')], reference_roles=['scene']), None, _=None)
+        tid = json.loads(res.body)['id']
+        with lock:
+            p = load(pid)
+            seg_of(p, i).update(clean={'task_id': tid})
+            save(p)
+        return view(p)
+
+    @app.post('/admin/cover/{pid}/generate')
+    async def generate(pid: str, req: GenerateRequest, _=Depends(member)):
+        p = load(pid)
+        idx = req.indexes if req.indexes is not None else list(range(len(p['segments'])))
+        d = pdir(pid)
+        w, h = target_size(p['info'])
+        jobs = []
+        for i in idx:
+            seg = seg_of(p, i)
+            if not seg.get('prompt', '').strip():
+                raise HTTPException(400, f'Đoạn {i + 1} chưa có prompt')
+            frame = d / f'first_{i}.jpg'
+            if seg.get('use_clean') and seg.get('clean'):
+                c = task_view(seg['clean']['task_id'])
+                if c['status'] != 'completed' or not c['filename']:
+                    raise HTTPException(400, f'Khung sạch của đoạn {i + 1} chưa tạo xong')
+                frame = Path(CFG.media_dir) / c['filename']
+            jobs.append((i, seg['prompt'], frame))
+        submitted = []
+        for i, prompt, frame in jobs:
+            raw = frame.read_bytes()
+            mime = 'image/png' if raw.startswith(b'\x89PNG') else ('image/webp' if raw[8:12] == b'WEBP' else 'image/jpeg')
+            res = await g['create_video'](g['VideoRequest'](
+                prompt=prompt, size=f'{w}x{h}', duration=10, prompt_language=req.lang, account_id=req.account_id,
+                reference_images=[f'data:{mime};base64,' + base64.b64encode(raw).decode()],
+                reference_roles=['first_frame']), _=None)
+            submitted.append((i, res['id'], prompt))
+        with lock:
+            p = load(pid)
+            for i, tid, prompt in submitted:
+                p['segments'][i]['attempts'].append({'task_id': tid, 'prompt': prompt, 'at': int(time.time())})
+            save(p)
+        return view(p)
+
+    @app.post('/admin/cover/{pid}/assemble')
+    def assemble_cover(pid: str, req: AssembleRequest, _=Depends(member)):
+        ff = need_ff()
+        with lock:
+            p = load(pid)
+            if (p.get('assembly') or {}).get('status') == 'running':
+                raise HTTPException(409, 'Đang ghép, chờ xong')
+            clips = []
+            for i, seg in enumerate(p['segments']):
+                done = [task_view(a['task_id']) for a in seg['attempts']]
+                done = [a for a in done if a['status'] == 'completed' and a['filename']]
+                if not done:
+                    raise HTTPException(400, f'Đoạn {i + 1} chưa có video tạo xong')
+                chosen = next((a for a in done if a['task_id'] == seg.get('chosen')), done[-1])
+                clips.append((chosen['filename'], round(seg['end'] - seg['start'], 3)))
+            p['assembly'] = {'status': 'running', 'keep_audio': req.keep_audio}
+            save(p)
+
+        def work():
+            try:
+                name = assemble(ff, CFG.media_dir, pdir(pid) / p['source'], p['info'], clips, req.keep_audio)
+                result = {'status': 'done', 'filename': name, 'url': g['media_url'](name)}
+            except Exception as exc:
+                result = {'status': 'error', 'error': str(exc) or type(exc).__name__}
+            with lock:
+                q = load(pid)
+                q['assembly'] = {**result, 'keep_audio': req.keep_audio}
+                save(q)
+        threading.Thread(target=work, daemon=True).start()
+        return view(load(pid))
+
+    # an interrupted assembly cannot finish after a restart
+    for f in root.glob('*/project.json') if root.exists() else []:
+        try:
+            p = json.loads(f.read_text('utf-8'))
+            if (p.get('assembly') or {}).get('status') == 'running':
+                p['assembly'] = {'status': 'error', 'error': 'Dịch vụ khởi động lại khi đang ghép; bấm ghép lại'}
+                save(p)
+        except (ValueError, KeyError):
+            continue
