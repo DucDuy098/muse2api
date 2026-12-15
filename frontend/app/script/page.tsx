@@ -249,6 +249,12 @@ function ScriptEditor() {
                     <Button size="icon-xs" variant="ghost" aria-label="Chèn cảnh phía sau" onClick={() => addScene(i + 1)}><Plus /></Button>
                     <Button size="icon-xs" variant="ghost" aria-label="Xóa cảnh" disabled={plan.scenes.length === 1} onClick={() => removeScene(i)}><X /></Button>
                   </div>
+                  {i > 0 && (
+                    <label className="flex items-center gap-2 text-sm" title="Cảnh bắt đầu từ khung hình cuối của cảnh trước. Chỉ dùng khi cùng nơi, cùng lúc, hành động nối liền.">
+                      <input type="checkbox" checked={!!s.continues} onChange={(e) => setScene(i, { continues: e.target.checked })} />
+                      Nối tiếp cảnh trước (dùng khung hình cuối của cảnh {i} làm khung hình đầu)
+                    </label>
+                  )}
                   <Textarea rows={2} value={s.visual} placeholder="Mô tả hình ảnh và hành động"
                     onChange={(e) => setScene(i, { visual: e.target.value })} />
                   <div className="grid gap-2 sm:grid-cols-2">

@@ -86,6 +86,16 @@ def probe(ff, path):
     return int(h) * 3600 + int(mi) * 60 + float(s), bool(re.search(r'Stream #\S+.*Audio:', err))
 
 
+def last_frame(ff, path):
+    """JPEG data URL of the frame 0.1s before the end (the very last decoded frame can be black/partial)."""
+    import base64
+    out = subprocess.run([ff, '-v', 'error', '-sseof', '-0.1', '-i', str(path), '-frames:v', '1', '-q:v', '3',
+                          '-f', 'image2', '-c:v', 'mjpeg', 'pipe:1'], capture_output=True)
+    if out.returncode != 0 or not out.stdout.startswith(b'\xff\xd8'):
+        raise RuntimeError(f'Không lấy được khung hình cuối của {Path(path).name}')
+    return 'data:image/jpeg;base64,' + base64.b64encode(out.stdout).decode()
+
+
 def _output_name(media_dir):
     base = time.strftime('phim_%Y%m%d_%H%M')
     name, n = base + '.mp4', 1

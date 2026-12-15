@@ -62,10 +62,11 @@ export interface MediaItem {
   prompt?: string;
   account_label?: string;
   dialogue?: string;
+  continues?: boolean;
 }
 
 export interface ScriptLine { speaker: string; line: string }
-export interface ScriptScene { visual: string; characters: string[]; dialogue: ScriptLine[]; camera: string }
+export interface ScriptScene { visual: string; characters: string[]; dialogue: ScriptLine[]; camera: string; continues?: boolean }
 export interface ScriptCharacter { name: string; look: string; library_id?: string | null }
 export interface LibraryCharacter { id: string; name: string; look: string; images: string[]; image_urls: string[] }
 export interface ScriptPlan { characters: ScriptCharacter[]; scenes: ScriptScene[] }

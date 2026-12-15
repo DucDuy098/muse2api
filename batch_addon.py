@@ -35,6 +35,19 @@ def parse_file(name, data):
         col=col or 'A'
         return [r.get(col,'').strip() for r in selected if r.get(col,'').strip()]
 
+def first_frame_for(b, row, media_dir, ff):
+    """Last frame of the previous scene's video, for a scene marked `continues`."""
+    prev = next((r for r in b['items'] if r['index'] == row['index'] - 1), None)
+    name = ((prev or {}).get('result') or {}).get('filename', '')
+    if not prev or prev.get('status') != 'completed' or not name:
+        raise RuntimeError(f"Cảnh {row['index'] - 1} chưa có video hoàn tất để nối khung hình")
+    path = (Path(media_dir) / name).resolve()
+    if path.parent != Path(media_dir).resolve() or not path.is_file():
+        raise RuntimeError(f"Không tìm thấy video cảnh {row['index'] - 1} để nối khung hình")
+    from film_merge import last_frame
+    return last_frame(ff, path)
+
+
 def install(g):
     from download_addon import install as install_downloads
     install_downloads(g)
@@ -82,6 +95,12 @@ def install(g):
                     else:
                         args['duration']=b['duration']
                         args['resend_references']=bool(row.get('resend_refs'))
+                        if row.get('continues'):
+                            from film_merge import ffmpeg_exe
+                            ff=ffmpeg_exe()
+                            if not ff: raise RuntimeError('Chưa có ffmpeg để nối khung hình. Chạy lại 01_CAI_DAT.bat')
+                            with lock: snapshot={'items':[dict(r) for r in b['items']]}
+                            args['first_frame']=first_frame_for(snapshot,row,g['CFG'].media_dir,ff)
                         result=asyncio.run(g['create_video'](g['VideoRequest'](**args),_=None))
                     with lock:
                         if row.get('previous_attempts'):
@@ -130,6 +149,9 @@ def install(g):
         if not isinstance(prompts,list) or not 1<=len(prompts)<=500 or any(not isinstance(x,str) or not x.strip() or len(x)>30000 for x in prompts): raise HTTPException(400,'Cần 1–500 prompt hợp lệ')
         dialogues=d.get('dialogues')
         if dialogues is not None and (not isinstance(dialogues,list) or len(dialogues)!=len(prompts) or any(not isinstance(x,str) or len(x)>5000 for x in dialogues)): raise HTTPException(400,'Lời thoại phải khớp số prompt')
+        continues=d.get('continues')
+        if continues is not None and (not isinstance(continues,list) or len(continues)!=len(prompts) or any(not isinstance(x,bool) for x in continues)): raise HTTPException(400,'Đánh dấu nối tiếp phải khớp số prompt')
+        if continues and any(continues) and d.get('generation_mode')!='coherent': raise HTTPException(400,'Nối khung hình chỉ dùng cho chuỗi đồng bộ')
         resend_every=d.get('resend_every',0)
         if not isinstance(resend_every,int) or not 0<=resend_every<=500: raise HTTPException(400,'Gửi lại ảnh mẫu: số cảnh không hợp lệ')
         if d.get('kind') not in ('image','video'): raise HTTPException(400,'Loại không hợp lệ')
@@ -156,18 +178,21 @@ def install(g):
             if any(b.get('account_id')==account and any(r['status'] in ('queued','submitting','running') for r in b['items']) for b in batches.values()): raise HTTPException(409,'Tài khoản này đang có lô chưa xong. Chọn tài khoản khác hoặc hoàn tất/dừng lô cũ.')
             bid='batch_'+uuid.uuid4().hex
             batches[bid]={'id':bid,'created_at':time.time(),'kind':d['kind'],'size':size,'duration':duration,'concurrency':concurrency,'items':[{'index':i+1,'prompt':x.strip(),'status':'queued',**({'dialogue':dialogues[i]} if dialogues else {}),
-                                                      **({'resend_refs':True} if resend_every and i and i%resend_every==0 else {})} for i,x in enumerate(prompts)]}
+                                                      **({'resend_refs':True} if resend_every and i and i%resend_every==0 else {}),
+                                                      **({'continues':True} if continues and i and continues[i] else {})} for i,x in enumerate(prompts)]}
             batches[bid].update(account_id=account,reference_files=documents,reference_images=references,reference_roles=roles,generation_mode=mode,prompt_language=lang,continuity_notes=notes); save()
         start_worker(bid)
         return {'id':bid}
     g['create_batch']=create_from
-    def dialogue_for_task(tid):
+    def scene_meta_for_task(tid):
+        """Per-scene data a library video carries into film merge: subtitle text and whether it continues the previous scene."""
         with lock:
             for b in batches.values():
                 for r in b['items']:
-                    if r.get('dialogue') and (r.get('task_id')==tid or any(a.get('task_id')==tid for a in r.get('previous_attempts',[]))): return r['dialogue']
-        return ''
-    g['_batch_dialogue_for_task']=dialogue_for_task
+                    if r.get('task_id')==tid or any(a.get('task_id')==tid for a in r.get('previous_attempts',[])):
+                        return {'dialogue':r.get('dialogue',''),'continues':bool(r.get('continues'))}
+        return {'dialogue':'','continues':False}
+    g['_batch_scene_meta_for_task']=scene_meta_for_task
     @app.get('/v1/batches')
     def listing(_=Depends(auth)):
         with lock:
@@ -188,7 +213,7 @@ def install(g):
                 failed=[r for r in b['items'] if r['status']=='failed']
                 if not failed:raise HTTPException(409,'Không có prompt lỗi')
                 clone=copy.deepcopy(b);newid='batch_'+uuid.uuid4().hex
-                clone.update(id=newid,account_id=account_id,generation_mode='independent',concurrency=1,created_at=time.time(),paused=False,pause_reason='',copied_from=bid,items=[{'index':i+1,'prompt':r['prompt'],'status':'queued',**({'dialogue':r['dialogue']} if r.get('dialogue') else {})} for i,r in enumerate(failed)])
+                clone.update(id=newid,account_id=account_id,generation_mode='independent',concurrency=1,created_at=time.time(),paused=False,pause_reason='',copied_from=bid,items=[{'index':i+1,'prompt':r['prompt'],'status':'queued',**({'dialogue':r['dialogue']} if r.get('dialogue') else {})} for i,r in enumerate(failed)])  # clone is independent: no frame continuity
                 batches[newid]=clone;save();start_worker(newid)
                 return {'ok':True,'id':newid}
             if action=='retry-failed':

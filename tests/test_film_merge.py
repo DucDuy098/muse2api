@@ -97,6 +97,27 @@ def test_merge_uses_given_srt(tmp_path, clips):
 
 
 @needs_ff
+def test_last_frame_is_end_of_clip(tmp_path):
+    import base64
+    from film_merge import last_frame
+    # 1s red then 1s blue: the last frame must be blue
+    subprocess.run([FF, '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=red:s=64x64:r=24:d=1', '-f', 'lavfi',
+                    '-i', 'color=blue:s=64x64:r=24:d=1', '-filter_complex', '[0][1]concat=n=2:v=1:a=0',
+                    '-pix_fmt', 'yuv420p', str(tmp_path / 'rb.mp4')], check=True)
+    url = last_frame(FF, str(tmp_path / 'rb.mp4'))
+    assert url.startswith('data:image/jpeg;base64,')
+    jpg = tmp_path / 'f.jpg'
+    jpg.write_bytes(base64.b64decode(url.partition(',')[2]))
+    rgb = subprocess.run([FF, '-v', 'error', '-i', str(jpg), '-vf', 'scale=1:1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'],
+                         capture_output=True, check=True).stdout
+    r, g, b = rgb[:3]
+    assert b > 150 and r < 80
+    with pytest.raises(RuntimeError):
+        (tmp_path / 'bad.mp4').write_bytes(b'junk')
+        last_frame(FF, str(tmp_path / 'bad.mp4'))
+
+
+@needs_ff
 def test_merge_failure_leaves_no_file(tmp_path, clips):
     (tmp_path / 'bad.mp4').write_bytes(b'not a video')
     with pytest.raises(RuntimeError):

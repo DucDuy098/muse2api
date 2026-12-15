@@ -485,6 +485,8 @@ class VideoRequest(BaseModel):
     reference_roles: list[str] | None = Field(default=None, max_length=8)
     # coherent only: attach the reference set again on this scene to limit identity drift in long chains
     resend_references: bool = False
+    # coherent only: start this scene from this frame (data URL), sent after the reference set
+    first_frame: str | None = Field(default=None, max_length=7 * 1024 * 1024)
 
 
 def prepare_references(req, images):
@@ -866,11 +868,11 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | list[str] | None = None,
     on_acquired=None, generation_mode="independent", sequence_id=None, continuity_notes="", on_account=None,
-                    resend_references=False) -> tuple[dict, str | None]:
+                    resend_references=False, first_frame=None) -> tuple[dict, str | None]:
     if generation_mode == "coherent":
         if not sequence_id: raise MuseGenerationError("Chuỗi đồng bộ cần sequence_id")
         return coherent_generate(sequence_id, prompt, kind, timeout, reference_image, on_progress, on_acquired, account_id, on_account,
-                                 resend=resend_references)
+                                 resend=resend_references, first_frame=first_frame)
     # Browser ownership covers account selection, retry and cleanup, not just generate().
     deadline = time.monotonic() + max(1, timeout)
     if not GEN_LOCK.acquire(timeout=max(1, timeout)):
@@ -1203,6 +1205,12 @@ async def images_edits(request: Request, _=Depends(auth)):
 @app.post("/v1/videos")
 @app.post("/v1/videos/generations")
 async def create_video(req: VideoRequest, _=Depends(auth)):
+    if req.first_frame:
+        if req.generation_mode != "coherent":
+            raise HTTPException(400, 'Khung hình đầu chỉ dùng cho chuỗi đồng bộ')
+        from video_references import validate_references
+        try: validate_references([req.first_frame])
+        except ValueError as exc: raise HTTPException(400, f'Khung hình đầu: {exc}')
     ref_img = None
     if req.reference_images:
         from video_references import ROLES
@@ -1238,7 +1246,7 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
                 _task_update(task["id"], progress=p)
             res, acc_id = _run_generation(prompt, "video", timeout, account_id=req.account_id, on_account=lambda aid: _task_update(task["id"], account=aid), on_progress=prog_cb,
                                           reference_image=ref_img, on_acquired=_on_acquired, generation_mode=req.generation_mode, sequence_id=req.sequence_id,
-                                          resend_references=req.resend_references)
+                                          resend_references=req.resend_references, first_frame=req.first_frame)
             vurl = media_url(res["filename"])
             _task_update(task["id"], status="completed", progress=100, account=acc_id,
                               elapsed=round(time.time() - timing["t0"], 1),
@@ -1988,7 +1996,7 @@ def admin_media(account_id: str|None=None,_=Depends(webauth.require_role("viewer
     for item in items:
         task=by_name.get(item['name']) or globals().get('_media_prompt_catalog',{}).get(item['name'],{})
         item.update(prompt=task.get('prompt',''),api_prompt=task.get('api_prompt',''),task_id=task.get('id'),
-                    dialogue=globals().get('_batch_dialogue_for_task',lambda t:'')(task.get('id')) if task.get('id') else '',account_id=task.get('account'),account_label=(store.get_account(task.get('account')) or {}).get('label',task.get('account') or 'Chưa phân loại'))
+                    **(globals().get('_batch_scene_meta_for_task',lambda t:{})(task.get('id')) if task.get('id') else {}),account_id=task.get('account'),account_label=(store.get_account(task.get('account')) or {}).get('label',task.get('account') or 'Chưa phân loại'))
         if item.get('account_id'):
             from account_media import index_result
             index_result(d,{'filename':item['name']},item['account_id'])

@@ -18,7 +18,10 @@ def split_prompt(script, scene_count):
         'CHỈ trả về một khối JSON, không giải thích, theo đúng cấu trúc:\n'
         '{"characters":[{"name":"Tên","look":"ngoại hình cố định"}],'
         '"scenes":[{"visual":"mô tả hình ảnh và hành động","characters":["Tên"],'
-        '"dialogue":[{"speaker":"Tên","line":"câu nói"}],"camera":"góc máy, chuyển động máy"}]}\n\n'
+        '"dialogue":[{"speaker":"Tên","line":"câu nói"}],"camera":"góc máy, chuyển động máy",'
+        '"continues":false}]}\n'
+        '"continues" là true khi cảnh này cùng nơi, cùng lúc và hành động nối liền ngay cảnh trước '
+        '(không cắt sang nơi hay thời điểm khác); cảnh đầu luôn là false.\n\n'
         'Kịch bản:\n' + script.strip())
 
 
@@ -43,7 +46,9 @@ def parse_reply(text):
         lines = [{'speaker': _s(d.get('speaker')), 'line': _s(d.get('line'))}
                  for d in sc.get('dialogue') or [] if isinstance(d, dict) and _s(d.get('line'))]
         names = [_s(n) for n in sc.get('characters') or [] if _s(n)]
-        scenes.append({'visual': _s(sc['visual']), 'characters': names, 'dialogue': lines, 'camera': _s(sc.get('camera'))})
+        cont = sc.get('continues') in (True, 'true', 'True', 1)
+        scenes.append({'visual': _s(sc['visual']), 'characters': names, 'dialogue': lines, 'camera': _s(sc.get('camera')),
+                       'continues': bool(scenes) and cont})
     if not scenes:
         raise ValueError(BAD_FORMAT)
     return {'characters': characters[:MAX_CHARACTERS], 'scenes': scenes[:MAX_SCENES]}
@@ -70,8 +75,8 @@ def _present(scene):
     return list(dict.fromkeys(scene.get('characters', []) + [d['speaker'] for d in scene.get('dialogue', []) if d.get('speaker')]))
 
 
-def gather_references(characters, scenes, images_for):
-    """Pick reference images, most-seen characters first, up to 8.
+def gather_references(characters, scenes, images_for, limit=MAX_REFERENCES):
+    """Pick reference images, most-seen characters first, up to `limit`.
     Returns (images, {name: [1-based image numbers]}, names left without images)."""
     count = {c['name']: 0 for c in characters}
     for s in scenes:
@@ -83,7 +88,7 @@ def gather_references(characters, scenes, images_for):
         own = images_for(c)
         if not own:
             continue
-        if len(images) + len(own) > MAX_REFERENCES:
+        if len(images) + len(own) > limit:
             dropped.append(c['name'])
             continue
         image_map[c['name']] = list(range(len(images) + 1, len(images) + len(own) + 1))
@@ -99,7 +104,12 @@ def _label(name, image_map):
 def scene_prompt(scene, characters, image_map=None):
     looks = {c['name']: c.get('look', '') for c in characters}
     present = _present(scene)
-    parts = [scene['visual']]
+    parts = []
+    if scene.get('continues'):
+        parts.append('Cảnh này nối liền ngay cảnh trước: ảnh đính kèm cuối cùng của lượt này là khung hình đầu. '
+                     'Bắt đầu video đúng từ ảnh khung hình đầu đó, giữ nguyên bố cục, ánh sáng, vị trí và trang phục nhân vật, '
+                     'rồi tiếp tục hành động.')
+    parts.append(scene['visual'])
     if scene.get('camera'):
         parts.append('Góc máy: ' + scene['camera'])
     if present:
@@ -147,6 +157,7 @@ def install(g):
         characters: list[str] = Field(default=[], max_length=MAX_CHARACTERS)
         dialogue: list[Line] = Field(default=[], max_length=30)
         camera: str = Field(default='', max_length=500)
+        continues: bool = False
 
     class Character(BaseModel):
         name: str = Field(min_length=1, max_length=200)
@@ -176,6 +187,8 @@ def install(g):
     def make_batch(req: BatchRequest, _=Depends(member)):
         chars = [c.model_dump() for c in req.characters]
         scenes = canonical_names([s.model_dump() for s in req.scenes], chars)
+        scenes[0]['continues'] = False  # nothing before the first scene to continue from
+        continues = [s['continues'] for s in scenes]
         lib = g.get('character_library')
 
         def images_for(c):
@@ -184,8 +197,11 @@ def install(g):
                 return []
             return lib.images_data(c['library_id'])
 
-        images, image_map, dropped = gather_references(chars, scenes, images_for)
+        # a resend turn that also carries the first frame must stay within 8 attachments
+        limit = MAX_REFERENCES - 1 if req.resend_every and any(continues) else MAX_REFERENCES
+        images, image_map, dropped = gather_references(chars, scenes, images_for, limit)
         res = g['create_batch']({
+            'continues': continues,
             'prompts': [scene_prompt(s, chars, image_map) for s in scenes],
             'dialogues': [dialogue_text(s) for s in scenes],
             'continuity_notes': continuity_notes(chars, image_map),

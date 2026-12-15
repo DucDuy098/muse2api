@@ -25,6 +25,35 @@ class FakeEngine:
         pass
 
 
+def make_g(tmp_path, engine):
+    pool = SimpleNamespace(acquire=lambda **kw: {'id': 'acc1', 'cookies': {}}, release=lambda aid: None)
+    g = {'CFG': SimpleNamespace(data_dir=str(tmp_path), media_dir=str(tmp_path)), 'engine': engine,
+         'ACCOUNT_POOL': pool, 'GEN_LOCK': threading.Lock(), 'MuseGenerationError': RuntimeError,
+         'app': FastAPI(), 'auth': lambda: None}
+    install(g)
+    return g
+
+
+def save_thread(tmp_path, sid):
+    import json
+    p = tmp_path / 'generation_sequences.json'
+    d = json.loads(p.read_text('utf-8'))
+    d[sid]['thread_url'] = 'https://muse.ai/thread/abc'
+    p.write_text(json.dumps(d), 'utf-8')
+
+
+def test_first_frame_attached_after_references_every_time(tmp_path):
+    engine = FakeEngine()
+    g = make_g(tmp_path, engine)
+    refs, ff = ['data:image/png;base64,AAAA'], 'data:image/jpeg;base64,BBBB'
+    g['coherent_generate']('s2', 'scene 1', 'video', 30, refs, None, None)
+    save_thread(tmp_path, 's2')
+    g = make_g(tmp_path, engine)
+    g['coherent_generate']('s2', 'scene 2', 'video', 30, refs, None, None, first_frame=ff)
+    g['coherent_generate']('s2', 'scene 3', 'video', 30, refs, None, None, resend=True, first_frame=ff)
+    assert engine.sent == [refs, [ff], refs + [ff]]
+
+
 def test_references_sent_once_unless_resend(tmp_path):
     engine = FakeEngine()
     pool = SimpleNamespace(acquire=lambda **kw: {'id': 'acc1', 'cookies': {}}, release=lambda aid: None)

@@ -25,7 +25,8 @@ export function FilmDialog({ items, onClose, onDone }: {
   onDone: (job: FilmJob) => void;
 }) {
   const [scenes, setScenes] = useState<SceneDraft[]>(() =>
-    items.map((item) => ({ item, text: item.dialogue ?? "", trimStart: 0, trimEnd: 0 })));
+    // A continuing scene opens on the previous scene's last frame; trimming 0.1s avoids showing it twice.
+    items.map((item) => ({ item, text: item.dialogue ?? "", trimStart: item.continues ? 0.1 : 0, trimEnd: 0 })));
   const [crossfade, setCrossfade] = useState(true);
   const [mode, setMode] = useState<SubtitleMode>("burn");
   const [srt, setSrt] = useState<{ name: string; text: string } | null>(null);
@@ -110,7 +111,7 @@ export function FilmDialog({ items, onClose, onDone }: {
                   {(["trimStart", "trimEnd"] as const).map((k) => (
                     <label key={k} className="flex items-center gap-1">
                       {k === "trimStart" ? "Cắt đầu" : "Cắt cuối"}
-                      <Input type="number" min={0} max={5} step={0.5} className="h-7 w-16" value={s[k]} disabled={running}
+                      <Input type="number" min={0} max={5} step={0.1} className="h-7 w-16" value={s[k]} disabled={running}
                         onChange={(e) => update(i, { [k]: Math.min(5, Math.max(0, Number(e.target.value) || 0)) })} />
                       giây
                     </label>

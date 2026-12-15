@@ -30,8 +30,19 @@ def test_parse_normalizes_and_drops_empty_lines():
     raw = {'scenes': [{'visual': '  Cảnh  ', 'dialogue': [{'speaker': 'A', 'line': ' '}, {'line': 'Chào'}]}]}
     out = parse_reply(json.dumps(raw))
     assert out['characters'] == []
-    assert out['scenes'][0] == {'visual': 'Cảnh', 'characters': [], 'camera': '',
+    assert out['scenes'][0] == {'visual': 'Cảnh', 'characters': [], 'camera': '', 'continues': False,
                                 'dialogue': [{'speaker': '', 'line': 'Chào'}]}
+
+
+def test_parse_continues_flag_first_scene_never_continues():
+    raw = {'scenes': [{'visual': 'A', 'continues': True}, {'visual': 'B', 'continues': 'true'}, {'visual': 'C'}]}
+    assert [s['continues'] for s in parse_reply(json.dumps(raw))['scenes']] == [False, True, False]
+    assert '"continues"' in split_prompt('x', None)
+
+
+def test_scene_prompt_first_frame_instruction():
+    s = {**REPLY['scenes'][1], 'continues': True}
+    assert 'khung hình đầu' in scene_prompt(s, CHARS) and 'khung hình đầu' not in scene_prompt(REPLY['scenes'][1], CHARS)
 
 
 def test_parse_rejects_garbage():
@@ -67,6 +78,8 @@ def test_gather_references_prefers_frequent_characters_and_caps_at_8():
     assert image_map == {'E': [1, 2], 'A': [3, 4], 'B': [5, 6], 'C': [7, 8]}
     assert dropped == ['D']
     assert gather_references(chars, scenes, lambda c: []) == ([], {}, [])
+    images, _, dropped = gather_references(chars, scenes, lambda c: imgs[c['name']], limit=7)
+    assert len(images) == 6 and dropped == ['C', 'D']
 
 
 def test_image_labels_in_notes_and_scene_prompt():
