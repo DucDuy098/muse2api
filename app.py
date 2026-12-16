@@ -46,7 +46,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from config import CFG
-from engine import ESSENTIAL_COOKIES, MuseAuthError, MuseEngine, MuseGenerationError
+from engine import ESSENTIAL_COOKIES, MuseAuthError, MuseEngine, MuseGenerationError, MuseLimitError
 from store import Store, account_expiry, min_expiry
 
 import sys
@@ -160,7 +160,7 @@ class AccountPoolManager:
 
     def acquire(self, account_id: str | None = None, preferred_id: str | None = None,
                 rotate: bool = True, force_rotate: bool = False,
-                timeout: float = 60.0, provider: str | None = None) -> dict:
+                timeout: float = 60.0, provider: str | None = None, exclude=()) -> dict:
         deadline = time.monotonic() + timeout
         with self.cond:
             while True:
@@ -181,7 +181,7 @@ class AccountPoolManager:
                         preferred_id=pref,
                         rotate=rotate,
                         force_rotate=force_rotate,
-                        exclude_ids=self.busy_accounts,
+                        exclude_ids=self.busy_accounts | set(exclude),
                         provider=provider
                     )
                     if acc:
@@ -889,22 +889,38 @@ def _run_generation(prompt: str, kind: str, timeout: int,
         GEN_LOCK.release()
 
 
+# (account_id, kind) -> monotonic time the Muse usage limit is assumed to last until.
+# ponytail: in-memory, fixed 6h; a restart forgets it and the next try re-detects the limit fast.
+LIMITED: dict[tuple[str, str], float] = {}
+LIMIT_HOLD = 6 * 3600
+
+
+def _limited_ids(kind: str) -> set[str]:
+    now = time.monotonic()
+    ids = {aid for (aid, k), until in LIMITED.items() if k == kind and until > now}
+    live = {a["id"] for a in store.accounts if a.get("enabled", True) and a.get("cookies")}
+    return set() if live <= ids else ids  # all limited: try anyway (limit may have reset) instead of waiting
+
+
 def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | list[str] | None = None, deadline=None, on_account=None) -> tuple[dict, str | None]:
     remaining_wait = int(deadline - time.monotonic()) if deadline is not None else timeout
     acc = ACCOUNT_POOL.acquire(account_id=account_id,
                                preferred_id=getattr(engine, "current_acc_id", None),
-                               timeout=max(1, remaining_wait))
+                               timeout=max(1, remaining_wait), exclude=_limited_ids(kind))
     cur_acc = acc
     last_exc = None
     try:
-        for attempt in range(2):
-            if attempt and account_id: break  # Explicit selection never silently changes account.
+        # A usage limit hops through every other account (even an explicitly chosen one: on_account
+        # shows the switch); any other error retries once, and never off an explicit account.
+        for attempt in range(2 + len(store.list_accounts())):
+            limit_hop = isinstance(last_exc, MuseLimitError)
+            if attempt and not limit_hop and (account_id or attempt >= 2): break
             if deadline is not None and time.monotonic() >= deadline:
                 raise MuseGenerationError("Đã hết thời gian chờ tổng, dừng thử lại")
             if attempt > 0:
-                if last_exc and "chỉ trả về văn bản" in str(last_exc):
+                if not limit_hop and last_exc and "chỉ trả về văn bản" in str(last_exc):
                     break
                 old_id = cur_acc["id"] if cur_acc else None
                 if old_id:
@@ -913,10 +929,16 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 rem = int(deadline - time.monotonic()) if deadline is not None else timeout
                 if rem <= 0:
                     break
-                alt = ACCOUNT_POOL.acquire(rotate=True, force_rotate=True, timeout=rem)
+                try:
+                    alt = ACCOUNT_POOL.acquire(rotate=True, force_rotate=True, timeout=min(rem, 30),
+                                               exclude=_limited_ids(kind) | ({old_id} if old_id else set()))
+                except MuseGenerationError:
+                    alt = None  # nobody else free/unlimited: surface the original error
                 if not alt or (old_id and alt["id"] == old_id):
                     if alt:
                         cur_acc = alt
+                    if limit_hop:
+                        last_exc = MuseLimitError(f"{last_exc} — không còn tài khoản nào chưa hết hạn mức {kind}")
                     break
                 cur_acc = alt
                 log.info("【生图/视频自动切号】切换到备用账号 %s (%s) 重试...", cur_acc.get("label"), cur_acc["id"])
@@ -948,6 +970,15 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 last_exc = exc
                 store.mark(cur_acc["id"], False, str(exc))
                 engine.close_current_page()
+            except MuseLimitError as exc:
+                last_exc = exc
+                LIMITED[(cur_acc["id"], kind)] = time.monotonic() + LIMIT_HOLD
+                store.mark(cur_acc["id"], True, f"Hết hạn mức {kind}: {str(exc)[:60]}")
+                log.warning("Account %s hit %s limit, switching", cur_acc["id"], kind)
+                try:
+                    engine.reset_thread()
+                except Exception:
+                    pass
             except MuseGenerationError as exc:
                 last_exc = exc
                 store.mark(cur_acc["id"], True, f"Lỗi tác vụ: {str(exc)[:60]}")

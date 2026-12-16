@@ -45,6 +45,15 @@ class MuseGenerationError(RuntimeError):
     pass
 
 
+class MuseLimitError(MuseGenerationError):
+    """Account hit Muse's usage limit for this kind; another account may still work."""
+
+
+# Muse's own wording when an account is out of quota (new agent reply only, not old thread text).
+LIMIT_RE = re.compile(r"generation limit|reached your (?:daily|weekly|monthly)|usage limit|out of credits"
+                      r"|upgrade now to create|额度不足|积分不足|达到上限", re.I)
+
+
 class MuseEngine:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -889,6 +898,8 @@ class MuseEngine:
             cur_cnt = st.get("cnt") or 0
             cur_txt = st.get("txt") or ""
             has_stop = bool(st.get("stop"))
+            if cur_cnt > base_agent_cnt and LIMIT_RE.search(cur_txt):
+                raise MuseLimitError(f"Tài khoản hết hạn mức: {cur_txt[:120]}")
             if cur_cnt > base_agent_cnt and cur_txt and not has_stop and len(atts) <= base_att_cnt:
                 # 检查是否包含媒体文件生成关键词（如 .webp, .png, .mp4, imagine_media 等），若是则说明正在产出媒体，绝不能误判为纯文本拒答
                 is_media_report = bool(re.search(r"\.(?:webp|png|jpe?g|mp4|webm)|imagine_media|deliverable|generated\s+.*image|verified\s+generated|artifact", cur_txt, re.I))

@@ -1,0 +1,42 @@
+import app as m
+from engine import LIMIT_RE, MuseLimitError
+
+
+def test_limit_text_detected():
+    assert LIMIT_RE.search("Muse: You've reached your daily video generation limit. Upgrade now to create more videos.")
+    assert not LIMIT_RE.search("Đây là video con chó phơi nắng của bạn.")
+
+
+def test_limit_hops_to_next_account(monkeypatch):
+    accs = [{"id": i, "label": i, "enabled": True, "cookies": {"c": 1}} for i in ("a", "b", "c")]
+    monkeypatch.setattr(m.store, "accounts", accs)
+    m.LIMITED.clear()
+    order = iter(["a", "b", "c"])
+    tried = []
+
+    class Pool:
+        def acquire(self, account_id=None, exclude=(), **kw):
+            if account_id: return accs[0]
+            for aid in order:
+                if aid not in exclude: return next(x for x in accs if x["id"] == aid)
+            raise m.MuseGenerationError("busy")
+        def release(self, aid): pass
+
+    def gen(cookies, prompt, account_id=None, **kw):
+        tried.append(account_id)
+        if account_id in ("a", "b"): raise MuseLimitError("Tài khoản hết hạn mức: daily video generation limit")
+        return {"filename": "x.mp4", "size": 1, "kind": "video"}
+
+    monkeypatch.setattr(m, "ACCOUNT_POOL", Pool())
+    monkeypatch.setattr(m, "_renew_and_persist", lambda *a, **k: None)
+    monkeypatch.setattr(m, "_sync_cookies", lambda *a: None)
+    monkeypatch.setattr(m.store, "mark", lambda *a: None)
+    for name in ("start", "generate", "reset_thread", "close_current_page"):
+        monkeypatch.setattr(m.engine, name, gen if name == "generate" else (lambda *a, **k: None))
+    monkeypatch.setattr("account_media.index_result", lambda *a: None)
+
+    switched = []
+    res, used = m._run_generation_locked("p", "video", 60, account_id="a", on_account=switched.append)
+    assert used == "c" and tried == ["a", "b", "c"] and switched == ["a", "b", "c"]
+    assert m._limited_ids("video") == {"a", "b"} and m._limited_ids("image") == set()
+    m.LIMITED.clear()
