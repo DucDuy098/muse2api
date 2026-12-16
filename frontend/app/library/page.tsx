@@ -1,12 +1,33 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { api, ApiError } from "@/lib/api";
 import type { MediaItem } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { FilmDialog } from "@/components/film-dialog";
+
+const PAGE = 40;
+
+/** Each <video> holds an HTTP/2 stream while it buffers; hundreds at once starve every other request
+ * of the tab (the whole site froze). So a card only gets its video once it scrolls near the screen. */
+function LazyVideo({ src }: { src: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [near, setNear] = useState(false);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || near) return;
+    const io = new IntersectionObserver(([e]) => e.isIntersecting && setNear(true), { rootMargin: "300px" });
+    io.observe(el);
+    return () => io.disconnect();
+  }, [near]);
+  return (
+    <div ref={ref} className="aspect-video w-full bg-muted">
+      {near && <video src={src} className="aspect-video object-cover w-full" muted preload="metadata" />}
+    </div>
+  );
+}
 
 function fmtBytes(n: number): string {
   if (n < 1024 * 1024) return (n / 1024).toFixed(0) + " KB";
@@ -21,6 +42,7 @@ export default function LibraryPage() {
   const [selecting, setSelecting] = useState(false);
   const [selected, setSelected] = useState<MediaItem[]>([]);
   const [filmOpen, setFilmOpen] = useState(false);
+  const [shown, setShown] = useState(PAGE);
 
   const load = useCallback(() => {
     return api.get<{ media: MediaItem[] }>("/admin/media")
@@ -58,7 +80,7 @@ export default function LibraryPage() {
         <p className="text-muted-foreground text-sm">Chưa có ảnh/video nào.</p>
       ) : (
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 2xl:grid-cols-5 gap-4">
-          {items.map((item) => {
+          {items.slice(0, shown).map((item) => {
             const order = selected.findIndex((x) => x.name === item.name) + 1;
             const pickable = selecting && item.kind === "video";
             return (
@@ -77,9 +99,9 @@ export default function LibraryPage() {
                 )}
                 {item.kind === "image" ? (
                   // eslint-disable-next-line @next/next/no-img-element
-                  <img src={api.base + item.url} alt={item.prompt ?? item.name} className="aspect-video object-cover w-full" />
+                  <img src={api.base + item.url} alt={item.prompt ?? item.name} loading="lazy" className="aspect-video object-cover w-full" />
                 ) : (
-                  <video src={api.base + item.url} className="aspect-video object-cover w-full" muted />
+                  <LazyVideo src={api.base + item.url} />
                 )}
                 <div className="p-2 text-xs space-y-1">
                   <div className="truncate text-muted-foreground" title={item.prompt}>{item.prompt || item.name}</div>
@@ -91,6 +113,11 @@ export default function LibraryPage() {
               </div>
             );
           })}
+        </div>
+      )}
+      {items.length > shown && (
+        <div className="flex justify-center">
+          <Button variant="outline" onClick={() => setShown((n) => n + PAGE)}>Xem thêm ({items.length - shown})</Button>
         </div>
       )}
       <Dialog open={!!preview} onOpenChange={(open) => !open && setPreview(null)}>
