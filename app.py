@@ -1927,7 +1927,9 @@ def extension_files():
 def admin_tasks(limit: int = 1000, account_id: str|None=None, _=Depends(webauth.require_role("viewer"))):
     tasks=store.list_tasks(100000 if account_id else limit)
     if account_id:tasks=[t for t in tasks if (t.get('account') or 'unassigned')==account_id][:limit]
-    return {'tasks':[dict(t,account_label=(store.get_account(t.get('account')) or {}).get('label',t.get('account') or 'Chưa phân loại')) for t in tasks]}
+    # api_prompt (the full prompt sent to Muse) is about half the size of a task and no list view shows it;
+    # the page polls this every 10s, so it stays out of the listing.
+    return {'tasks':[dict({k:v for k,v in t.items() if k!='api_prompt'},account_label=(store.get_account(t.get('account')) or {}).get('label',t.get('account') or 'Chưa phân loại')) for t in tasks]}
 
 
 @app.get("/admin/tasks/{tid}/stream")
@@ -1995,7 +1997,7 @@ def admin_media(account_id: str|None=None,_=Depends(webauth.require_role("viewer
         if filename and filename not in by_name:by_name[filename]=task
     for item in items:
         task=by_name.get(item['name']) or globals().get('_media_prompt_catalog',{}).get(item['name'],{})
-        item.update(prompt=task.get('prompt',''),api_prompt=task.get('api_prompt',''),task_id=task.get('id'),
+        item.update(prompt=task.get('prompt',''),task_id=task.get('id'),
                     **(globals().get('_batch_scene_meta_for_task',lambda t:{})(task.get('id')) if task.get('id') else {}),account_id=task.get('account'),account_label=(store.get_account(task.get('account')) or {}).get('label',task.get('account') or 'Chưa phân loại'))
         if item.get('account_id'):
             from account_media import index_result

@@ -51,7 +51,7 @@ export default function TasksPage() {
 
   useEffect(() => {
     load();
-    const interval = setInterval(load, 10000);
+    const interval = setInterval(() => { if (!document.hidden) load(); }, 10000); // no polling in background tabs
     return () => clearInterval(interval);
   }, [load]);
 
