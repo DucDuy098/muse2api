@@ -22,3 +22,6 @@ release/
 .idea/
 Thumbs.db
 .DS_Store
+
+# leftovers of test runs that crashed before TemporaryDirectory cleanup
+/tmp*/

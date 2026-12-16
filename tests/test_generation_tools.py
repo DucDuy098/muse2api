@@ -38,7 +38,8 @@ async def check():
    with stream:stream.write(b'fixture')
    return {'filename':target.name,'kind':expect,'size':7,'path':str(target)}
   app.engine.generate=generate
-  async with QueryClient(app.app,{'Authorization':'Bearer qa-only'}) as c:
+  import webauth;owner='m2a_session='+webauth.make_session_cookie(1,'qa','owner')
+  async with QueryClient(app.app,{'Authorization':'Bearer qa-only','Cookie':owner}) as c:
    async def wait_task(tid):
     for _ in range(500):
      t=app.store.get_task(tid)

@@ -16,7 +16,7 @@ class Handler(BaseHTTPRequestHandler):
 with tempfile.TemporaryDirectory(dir=ROOT/'work',ignore_cleanup_errors=True) as tmp:
  with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
  server=ThreadingHTTPServer(('127.0.0.1',0),Handler);threading.Thread(target=server.serve_forever,daemon=True).start()
- cfg=SimpleNamespace(chromium=detect_browser({}),cdp_port=port,profile_dir=tmp+'/profile',data_dir=tmp,download_dir=tmp+'/downloads',home_dir=tmp,extra_path='')
+ cfg=SimpleNamespace(chromium=detect_browser({}),cdp_port=port,profile_dir=tmp+'/profile',data_dir=tmp,download_dir=tmp+'/downloads',home_dir=tmp,extra_path='',proxy=None,proxy_local_port=0)
  engine=MuseEngine(cfg);barrier=threading.Barrier(2)
  def run(value):
   engine.start();pid=engine.proc.pid;page=engine._open_page();engine.page=page

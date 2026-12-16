@@ -89,7 +89,7 @@ def test_analyze_real_video(tmp_path):
 def make_client(tmp_path, reply='===VIDEO===\nprompt A\n===IMAGE===\nclean frame\n===NOTES===\nok'):
     app, calls, tasks = FastAPI(), {'videos': [], 'chat': []}, {}
     media = tmp_path / 'media'
-    media.mkdir()
+    media.mkdir(exist_ok=True)
 
     def stream(cookies, prompt, exp, timeout, account_id=None, images=None):
         calls['chat'].append((prompt, images))
@@ -429,13 +429,11 @@ def have_mediapipe():
         return False
 
 
-@needs_ff
-@pytest.mark.skipif(not have_mediapipe(), reason='mediapipe not installed')
-def test_track_endpoint_runs_in_background(tmp_path, request):
+def copy_models(tmp_path, request):
+    """MediaPipe models live in pytest's cache so they download once per machine."""
     import shutil
-    import time
     import motion_track as mt
-    try:  # models live in pytest's cache so they download once per machine
+    try:
         cached = mt.ensure_models(request.config.cache.mkdir('mediapipe_models'))
     except Exception as exc:
         pytest.skip(f'cannot fetch MediaPipe models: {exc}')
@@ -443,6 +441,12 @@ def test_track_endpoint_runs_in_background(tmp_path, request):
     for f in cached.values():
         shutil.copy(f, tmp_path / 'models' / f.name)
 
+
+@needs_ff
+@pytest.mark.skipif(not have_mediapipe(), reason='mediapipe not installed')
+def test_track_endpoint_runs_in_background(tmp_path, request):
+    import time
+    copy_models(tmp_path, request)
     c, _ = make_client(tmp_path)
     src = tmp_path / 'in.mp4'
     make_source(src)
@@ -631,3 +635,51 @@ def test_variants_assist_mode_and_batch_run(tmp_path):
     assert len(calls['videos']) == 4
     rows = c.get(f'/admin/cover/{pid}').json()['variant_rows']
     assert [r['auto']['status'] for r in rows] == ['done', 'done']
+
+
+@needs_ff
+@pytest.mark.skipif(not have_mediapipe(), reason='mediapipe not installed')
+def test_end_to_end_auto_cover_with_tracking_texts_and_restart(tmp_path, request):
+    """Upload -> automatic run (prompts, takes, check, real MediaPipe/flow tracking, Muse judge, assembly)
+    -> re-assemble at 1080 with a CTA -> restart keeps the finished project. Only Muse is faked."""
+    copy_models(tmp_path, request)
+
+    def reply(prompt):
+        if 'người duyệt chất lượng' in prompt:
+            return ('===SCORES===\nnhan_dang: 8/10\nchuyen_dong: 8/10\nbo_cuc: 8/10\nloi_hinh: 8/10\ntong: 8/10\n'
+                    '===ISSUES===\n- không có')
+        return '===VIDEO===\nprompt A\n===IMAGE===\nclean frame\n===NOTES===\nok'
+
+    c, calls = make_client(tmp_path, reply)
+    src = tmp_path / 'in.mp4'
+    make_source(src)
+    pid = c.post('/admin/cover', files={'file': ('in.mp4', src.read_bytes(), 'video/mp4')}, data={'name': 'E2E'}).json()['id']
+    r = c.post(f'/admin/cover/{pid}/auto', json={'mode': 'auto', 'target': 1, 'rounds': 1, 'judge': True, 'track': True})
+    assert r.status_code == 200, r.text
+    for _ in range(480):
+        p = c.get(f'/admin/cover/{pid}').json()
+        if (p.get('auto') or {}).get('status') not in (None, 'running'):
+            break
+        time.sleep(0.25)
+    assert p['auto']['status'] == 'done', p['auto']
+    assert len(calls['videos']) == 2 and p['used'] == 2
+    for seg in p['segments']:
+        take = next(a for a in seg['attempts'] if a['task_id'] == seg['chosen'])
+        assert take['status'] == 'completed' and take['check']['issues'] is not None
+        assert take['track']['status'] == 'done' and 'motion_corr' in take['track']['summary']
+        assert take['score']['judge'] == 8 and 0 <= take['score']['score'] <= 100
+    a = p['assembly']
+    assert a['status'] == 'done', a
+    info = vc.probe_info(FF, tmp_path / 'media' / a['filename'])
+    assert (info['width'], info['height'], info['has_audio']) == (720, 1280, True) and abs(info['duration'] - 12) < 0.3
+
+    body = {'size': '1080', 'keep_audio': True, 'texts': [{'text': 'Mua ngay', 'start': 9, 'end': 12, 'style': 'cta'}]}
+    assert c.post(f'/admin/cover/{pid}/assemble', json=body).status_code == 200
+    p = wait_for(c, pid, lambda x: x['assembly']['status'] != 'running')
+    assert p['assembly']['status'] == 'done' and p['assembly']['filename'] != a['filename'], p['assembly']
+    info = vc.probe_info(FF, tmp_path / 'media' / p['assembly']['filename'])
+    assert (info['width'], info['height']) == (1080, 1920) and abs(info['duration'] - 12) < 0.3
+
+    c2, _ = make_client(tmp_path, reply)  # restart: a fresh app over the same data dir
+    q = c2.get(f'/admin/cover/{pid}').json()
+    assert q['assembly'] == p['assembly'] and q['auto']['status'] == 'done' and q['finish']['size'] == '1080'

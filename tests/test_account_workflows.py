@@ -46,7 +46,8 @@ async def check():
             with guard:active.remove(aid)
     app.engine.generate=generate
     doc={'name':'kịch bản.md','data':'data:text/markdown;base64,'+base64.b64encode('Kịch bản tham chiếu'.encode()).decode()}
-    async with QueryClient(app.app,{'Authorization':'Bearer qa-only'}) as client:
+    import webauth;owner='m2a_session='+webauth.make_session_cookie(1,'qa','owner')
+    async with QueryClient(app.app,{'Authorization':'Bearer qa-only','Cookie':owner}) as client:
         async def post(path,data):
             r=await client.request('POST',path,json_data=data);assert r.status_code in (200,202),(path,r.body)
             return r.json()
