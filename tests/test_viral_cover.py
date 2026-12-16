@@ -105,11 +105,24 @@ def make_client(tmp_path, reply='===VIDEO===\nprompt A\n===IMAGE===\nclean frame
         tasks[tid] = {'status': 'completed', 'result': {'filename': f'{tid}.mp4'}}
         return {'id': tid}
 
+    calls['images'] = []
+
+    def create_image_task(req, key=None, _=None):  # a finished clean frame right away
+        tid = f'img_{len(calls["images"])}'
+        calls['images'].append(req)
+        subprocess.run([FF, '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=pink:s=360x640', '-frames:v', '1',
+                        str(media / f'{tid}.jpg')], check=True)
+        tasks[tid] = {'status': 'completed', 'result': {'filename': f'{tid}.jpg'}}
+        return SimpleNamespace(body=json.dumps({'id': tid}).encode())
+
     g = {'app': app, 'webauth': SimpleNamespace(require_role=lambda r: (lambda: {'role': 'owner'})),
          'store': SimpleNamespace(get_task=tasks.get, pick_account=lambda **k: {'id': 'a1', 'cookies': {}}),
          'CFG': SimpleNamespace(data_dir=str(tmp_path), media_dir=str(media), chat_timeout=60),
          'safe_chat_stream': stream, 'create_video': create_video, 'VideoRequest': lambda **k: SimpleNamespace(**k),
+         'create_image_task': create_image_task, 'ImageRequest': lambda **k: SimpleNamespace(**k),
          'media_url': lambda n: '/v1/media/' + n}
+    import characters
+    characters.install(g)
     vc.install(g)
     return TestClient(app), calls
 
@@ -560,3 +573,61 @@ def test_assemble_with_texts_voice_and_1080(tmp_path):
 
     assert c.delete(f'/admin/cover/{pid}/voice').json()['voice'] is None
     assert not list((tmp_path / 'cover' / pid).glob('voice*'))
+
+
+@needs_ff
+def test_variants_assist_mode_and_batch_run(tmp_path):
+    import os
+
+    def reply(prompt):
+        if 'người duyệt chất lượng' in prompt:
+            return '===SCORES===\ntong: 9/10\n===ISSUES===\n- không có'
+        return '===VIDEO===\nprompt A\n===IMAGE===\nclean frame\n===NOTES===\nok'
+
+    c, calls = make_client(tmp_path, reply)
+    char = c.post('/admin/characters', json={'name': 'Lan', 'look': 'tóc ngắn', 'images': [PNG]}).json()
+    src = tmp_path / 'in.mp4'
+    make_source(src)
+    pid = c.post('/admin/cover', files={'file': ('in.mp4', src.read_bytes(), 'video/mp4')}, data={'name': 'Mẫu'}).json()['id']
+
+    assert c.post(f'/admin/cover/{pid}/variants', json={'variants': [{'name': 'x', 'characters': ['char_nope']}]}).status_code == 404
+    r = c.post(f'/admin/cover/{pid}/variants', json={'variants': [
+        {'name': 'Lan EN', 'characters': [char['id']], 'lang': 'en'}, {'name': 'Gốc VI'}]}).json()
+    a, b = r['created']
+    assert [(v['name'], v['cast'], v['lang']) for v in r['project']['variant_rows']] == [
+        ('Mẫu · Lan EN', ['Lan'], 'en'), ('Mẫu · Gốc VI', [], 'vi')]
+    va = c.get(f'/admin/cover/{a}').json()
+    assert va['parent'] == pid and all(s['prompt'] == '' and s['attempts'] == [] for s in va['segments'])
+    assert os.stat(tmp_path / 'cover' / a / 'source.mp4').st_nlink >= 2  # hard link, not a 2nd copy
+    assert (tmp_path / 'cover' / a / 'sheet_1.jpg').is_file()
+
+    def wait(p_id, until):
+        for _ in range(400):
+            p = c.get(f'/admin/cover/{p_id}').json()
+            if (p.get('auto') or {}).get('status') in until:
+                return p
+            time.sleep(0.25)
+        raise AssertionError(p.get('auto'))
+
+    opts = {'track': False, 'target': 75, 'rounds': 2}
+    assert c.post(f'/admin/cover/{a}/auto', json={**opts, 'mode': 'assist'}).status_code == 200
+    p = wait(a, ('waiting', 'error'))
+    assert p['auto']['status'] == 'waiting', p['auto']
+    assert [s['prompt'] for s in p['segments']] == ['prompt A', 'prompt A'] and calls['videos'] == []
+    assert all(s['use_clean'] for s in p['segments']) and len(calls['images']) == 2  # new cast: clean frame per scene
+    assert 'tiếng Anh' in calls['chat'][0][0]  # the variant's language
+
+    assert c.post(f'/admin/cover/{a}/auto/continue').status_code == 200
+    p = wait(a, ('done', 'error', 'stopped'))
+    assert p['auto']['status'] == 'done' and p['assembly']['status'] == 'done', p['auto']
+    assert [v.reference_roles[0] for v in calls['videos']] == ['first_frame', 'first_frame'] and len(calls['videos']) == 2
+    assert all(s['chosen'] for s in p['segments'])
+
+    # batch: A is already good (re-scored, no new take), B gets prompts, takes and its assembly
+    assert c.post(f'/admin/cover/{pid}/variants/run', json={**opts, 'clean': False}).status_code == 200
+    for v in (a, b):
+        p = wait(v, ('done', 'error', 'stopped'))
+        assert p['auto']['status'] == 'done' and p['assembly']['status'] == 'done', (v, p['auto'])
+    assert len(calls['videos']) == 4
+    rows = c.get(f'/admin/cover/{pid}').json()['variant_rows']
+    assert [r['auto']['status'] for r in rows] == ['done', 'done']

@@ -13,6 +13,7 @@ import { ComparePlayer } from "@/components/compare-player";
 import { MotionReport, type MotionTrack } from "@/components/motion-report";
 import { AutofixPanel, ScoreView, type Autofix, type TakeScore } from "@/components/autofix-panel";
 import { FinishPanel, type Finish, type VoiceFile } from "@/components/finish-panel";
+import { AutoPanel, VariantsPanel, type AutoState, type VariantRow } from "@/components/auto-panel";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
@@ -37,6 +38,7 @@ interface Project {
   cast: { characters: string[]; product: string | null };
   cast_lines: { kind: "character" | "product"; id: string; name: string; images: number[]; dropped: number }[];
   limits: { max_attempts: number; budget: number }; used: number;
+  auto?: AutoState | null; parent?: string; variant_rows: VariantRow[]; lang?: "vi" | "en";
 }
 interface ProjectRow { id: string; name: string; created: number; duration: number; segments: number }
 
@@ -64,6 +66,7 @@ export default function CoverPage() {
   const loadRows = useCallback(() => api.get<ProjectRow[]>("/admin/cover").then(setRows).catch(() => {}), []);
   const open = useCallback((id: string) => api.get<Project>(`/admin/cover/${id}`).then((x) => {
     setP(x);
+    if (x.lang) setLang(x.lang); // a variant writes prompts in its own language
     try { localStorage.setItem(LAST_KEY, id); } catch { /* storage blocked */ }
   }).catch(() => setP(null)), []);
 
@@ -78,7 +81,8 @@ export default function CoverPage() {
   }, [loadRows, open]);
 
   // Poll while Muse tasks or the assembly are still running.
-  const running = !!p && (p.assembly?.status === "running" ||
+  const running = !!p && (p.assembly?.status === "running" || p.auto?.status === "running" ||
+    p.variant_rows.some((v) => v.auto?.status === "running") ||
     p.segments.some((s) => s.waiting_chain || s.attempts.some((a) => live(a.status) || a.track?.status === "running" || a.score?.status === "running")
       || s.autofix?.status === "running" || live(s.clean?.status)));
   useEffect(() => {
@@ -287,6 +291,39 @@ export default function CoverPage() {
               )}
             </CardContent>
           </Card>
+
+          <Card>
+            <CardHeader><CardTitle className="text-base">Chế độ chạy: hỗ trợ hoặc tự động</CardTitle></CardHeader>
+            <CardContent>
+              {p.parent && (
+                <p className="mb-2 text-xs text-muted-foreground">Biến thể của dự án gốc ·{" "}
+                  <button className="underline" onClick={() => open(p.parent!)}>mở dự án gốc</button></p>
+              )}
+              <AutoPanel auto={p.auto} busy={!!busy} hasCast={p.cast.characters.length > 0}
+                onStart={(o) => act("auto", () => api.post<Project>(`/admin/cover/${p.id}/auto`, { ...o, lang, account_id: accountId === "auto" ? null : accountId }),
+                  o.mode === "assist" ? "Đang viết prompt cho mọi đoạn" : "Đã bắt đầu chạy tự động")}
+                onContinue={() => act("autoc", () => api.post<Project>(`/admin/cover/${p.id}/auto/continue`), "Đang tạo video và ghép")}
+                onStop={() => act("autos", () => api.post<Project>(`/admin/cover/${p.id}/auto/stop`))} />
+            </CardContent>
+          </Card>
+
+          {!p.parent && (
+            <Card>
+              <CardHeader><CardTitle className="text-base">Biến thể hàng loạt</CardTitle></CardHeader>
+              <CardContent>
+                <p className="mb-2 text-xs text-muted-foreground">
+                  Một video mẫu, nhiều bản cover: mỗi biến thể là một dự án riêng dùng chung số đo và đoạn của video này,
+                  với nhân vật, sản phẩm, ngôn ngữ khác. Không tốn lượt tạo cho tới khi chạy.
+                </p>
+                <VariantsPanel rows={p.variant_rows} chars={chars} products={products} busy={!!busy}
+                  onCreate={(v) => act("var", () => api.post<{ project: Project }>(`/admin/cover/${p.id}/variants`, { variants: v }).then((r) => r.project),
+                    `Đã tạo ${v.length} biến thể`)}
+                  onRun={(o) => act("varrun", () => api.post<Project>(`/admin/cover/${p.id}/variants/run`, { ...o, account_id: accountId === "auto" ? null : accountId }),
+                    "Đã bắt đầu chạy hàng loạt")}
+                  onOpen={(id) => { open(id); loadRows(); window.scrollTo({ top: 0 }); }} />
+              </CardContent>
+            </Card>
+          )}
 
           {p.segments.map((s, i) => {
             const len = s.end - s.start;

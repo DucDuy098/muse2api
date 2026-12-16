@@ -781,6 +781,15 @@ def install(g):
             s['vague'] = vague_words(s.get('prompt'))
         out['cast'] = out.get('cast') or {'characters': [], 'product': None}
         out['cast_lines'] = cast_refs(p, data=False)[1]
+        out['variant_rows'] = []
+        for vid in p.get('variants', []):
+            try:
+                q = load(vid)
+            except HTTPException:
+                continue  # deleted variant
+            out['variant_rows'].append({'id': vid, 'name': q['name'], 'lang': q.get('lang', 'vi'),
+                                        'cast': [c['name'] for c in cast_refs(q, data=False)[1]],
+                                        'auto': q.get('auto'), 'assembly': q.get('assembly')})
         return out
 
     MAX_CAST_IMAGES = 7  # Muse takes 8 images per message and the start frame is one of them
@@ -880,6 +889,26 @@ def install(g):
         judge: bool = True
         track: bool = True
         lang: str = Field(default='vi', pattern='^(vi|en)$')
+        account_id: str | None = Field(default=None, max_length=100)
+
+    class VariantItem(BaseModel):
+        name: str = Field(min_length=1, max_length=100)
+        characters: list[str] = Field(default=[], max_length=3)
+        product: str | None = Field(default=None, max_length=100)
+        lang: str = Field(default='vi', pattern='^(vi|en)$')
+
+    class VariantsRequest(BaseModel):
+        variants: list[VariantItem] = Field(min_length=1, max_length=10)
+
+    class PipelineRequest(BaseModel):
+        mode: str = Field(default='auto', pattern='^(assist|auto)$')  # assist: stop after prompts for review
+        target: int = Field(default=75, ge=1, le=100)
+        rounds: int = Field(default=2, ge=1, le=10)
+        judge: bool = True
+        track: bool = True
+        clean: bool = True       # clean first frames with the new cast at scene starts (when characters are swapped)
+        assemble: bool = True
+        lang: str | None = Field(default=None, pattern='^(vi|en)$')  # default: the project's (variant's) language
         account_id: str | None = Field(default=None, max_length=100)
 
     class TrackRequest(BaseModel):
@@ -1181,6 +1210,219 @@ def install(g):
         threading.Thread(target=track_worker, args=(pid, i, a['task_id'], t['filename'], ff), daemon=True).start()
         return view(load(pid))
 
+    BIG_FILES = ('source', 'preview')  # hard-linked into variants, never rewritten in place
+
+    @app.post('/admin/cover/{pid}/variants')
+    def make_variants(pid: str, req: VariantsRequest, _=Depends(member)):
+        """Copies of a project for other characters/products/languages: same measured source, segments and finish
+        settings, no prompts or takes yet. Large files are hard-linked, not copied."""
+        import os
+        p = load(pid)
+        for v in req.variants:
+            for cid in v.characters:
+                if cid not in g['character_library'].items:
+                    raise HTTPException(404, f'Không có nhân vật {cid}')
+            if v.product and v.product not in g['product_library'].items:
+                raise HTTPException(404, f'Không có sản phẩm {v.product}')
+        src_dir, made = pdir(pid), []
+        for v in req.variants:
+            vid = uuid.uuid4().hex[:12]
+            d = root / vid
+            d.mkdir(parents=True)
+            for f in src_dir.iterdir():
+                if not f.is_file() or f.name.startswith(('project.', 'voice', 'gen_sheet_', 'chain_', 'preview_tmp')):
+                    continue
+                if f.stem in BIG_FILES:
+                    try:
+                        os.link(f, d / f.name)
+                        continue
+                    except OSError:
+                        pass  # other filesystem: copy
+                shutil.copy2(f, d / f.name)
+            q = json.loads(json.dumps(p))
+            q.update(id=vid, name=f'{p["name"]} · {v.name}'[:200], created=int(time.time()), parent=pid, variants=[],
+                     cast={'characters': v.characters, 'product': v.product}, lang=v.lang, assembly=None, voice=None,
+                     used=0, auto=None)
+            for seg in q['segments']:
+                for k in ('waiting_chain', 'chain_error', 'autofix'):
+                    seg.pop(k, None)
+                seg.update(prompt='', image_prompt='', warnings='', attempts=[], clean=None, use_clean=False, chosen=None)
+            save(q)
+            made.append(vid)
+        with lock:
+            p = load(pid)
+            p['variants'] = p.get('variants', []) + made
+            save(p)
+        return {'created': made, 'project': view(p)}
+
+    def wait_task(tid, timeout):
+        end = time.time() + timeout
+        while True:
+            t = task_view(tid)
+            if t['status'] in ('completed', 'failed', 'missing') or time.time() > end:
+                return t
+            time.sleep(3)
+
+    def run_pipeline(pid, req, ff, phase):
+        """assist/auto mode for one project: prompts (+ clean frames) -> [assist: wait for review] -> per segment
+        self-correction loop in order (continuing shots chain from the take just chosen) -> assembly."""
+        def upd(**kw):
+            with lock:
+                p = load(pid)
+                p['auto'] = {**(p.get('auto') or {}), **kw}
+                save(p)
+
+        def log(text):
+            with lock:
+                p = load(pid)
+                p['auto'].setdefault('log', []).append({'at': int(time.time()), 'text': text})
+                save(p)
+
+        def stopping():
+            return (load(pid).get('auto') or {}).get('stop')
+
+        lang = req.lang or load(pid).get('lang', 'vi')
+        wait = getattr(CFG, 'video_timeout', 1800) + 600
+        try:
+            n = len(load(pid)['segments'])
+            if phase == 'prepare':
+                for i in range(n):
+                    if stopping():
+                        raise InterruptedError
+                    if not load(pid)['segments'][i].get('prompt', '').strip():
+                        upd(step=f'Muse viết prompt đoạn {i + 1}/{n}')
+                        asyncio.run(write_core(pid, i, lang))
+                        log(f'Đã viết prompt đoạn {i + 1}')
+                p = load(pid)
+                cleaned = 0
+                if req.clean and p.get('cast', {}).get('characters'):
+                    for i, seg in enumerate(p['segments']):
+                        if stopping():
+                            raise InterruptedError
+                        if chains(seg, i) or not seg.get('image_prompt', '').strip() or seg.get('use_clean'):
+                            continue
+                        upd(step=f'Tạo khung sạch có nhân vật mới cho đoạn {i + 1}')
+                        clean_frame(pid, i, None)
+                        t = wait_task(load(pid)['segments'][i]['clean']['task_id'], wait)
+                        if t['status'] == 'completed':
+                            with lock:
+                                q = load(pid)
+                                q['segments'][i]['use_clean'] = True
+                                save(q)
+                            cleaned += 1
+                            log(f'Khung sạch đoạn {i + 1} xong, dùng làm khung đầu')
+                        else:
+                            log(f'Khung sạch đoạn {i + 1} lỗi ({t.get("error") or t["status"]}), dùng khung gốc')
+                if req.mode == 'assist':
+                    upd(status='waiting', step=None,
+                        message='Đã viết prompt' + (f' và tạo {cleaned} khung sạch có nhân vật mới' if cleaned else '') +
+                                '. Xem lại từng đoạn, sửa nếu cần, rồi bấm Tiếp tục để tạo video')
+                    return
+            for i in range(n):
+                if stopping():
+                    raise InterruptedError
+                upd(step=f'Vòng tự sửa đoạn {i + 1}/{n}')
+                af = AutofixRequest(target=req.target, rounds=req.rounds, judge=req.judge, track=req.track,
+                                    lang=lang, account_id=req.account_id)
+                with lock:
+                    q = load(pid)
+                    q['segments'][i]['autofix'] = {'status': 'running', 'round': 0, 'rounds': af.rounds, 'target': af.target,
+                                                   'judge': af.judge, 'step': 'Bắt đầu', 'log': [], 'started': int(time.time())}
+                    save(q)
+                autofix_worker(pid, i, af, ff)
+                seg = load(pid)['segments'][i]
+                log(f'Đoạn {i + 1}: {seg["autofix"].get("message")}')
+                if not take(seg):
+                    raise RuntimeError(f'Đoạn {i + 1} không có bản tạo dùng được; dừng')
+            if req.assemble:
+                if stopping():
+                    raise InterruptedError
+                upd(step='Đang ghép bản cover')
+                finish = load(pid).get('finish') or {}
+                assemble_cover(pid, AssembleRequest(**{k: v for k, v in finish.items() if k != 'voice'},
+                                                    voice=finish.get('voice') if load(pid).get('voice') else None), None)
+                end = time.time() + 1800
+                while (load(pid).get('assembly') or {}).get('status') == 'running' and time.time() < end:
+                    time.sleep(1)
+                a = load(pid).get('assembly') or {}
+                if a.get('status') != 'done':
+                    raise RuntimeError(f'Ghép lỗi: {a.get("error") or a.get("status")}')
+                log('Đã ghép bản cover')
+            upd(status='done', step=None, stop=False, message='Hoàn tất' + (', đã ghép bản cover' if req.assemble else ''))
+        except InterruptedError:
+            upd(status='stopped', step=None, stop=False, message='Đã dừng theo yêu cầu')
+        except Exception as exc:
+            upd(status='error', step=None, stop=False, message=getattr(exc, 'detail', None) or str(exc) or type(exc).__name__)
+
+    def start_pipeline(pid, req, step='Bắt đầu'):
+        with lock:
+            p = load(pid)
+            if (p.get('auto') or {}).get('status') == 'running':
+                raise HTTPException(409, f'Dự án {p["name"]} đang chạy tự động')
+            p['auto'] = {'status': 'running', 'mode': req.mode, 'step': step, 'log': [], 'opts': req.model_dump(),
+                         'started': int(time.time())}
+            save(p)
+
+    @app.post('/admin/cover/{pid}/auto')
+    def auto_run(pid: str, req: PipelineRequest, _=Depends(member)):
+        ff = need_ff()
+        start_pipeline(pid, req)
+        threading.Thread(target=run_pipeline, args=(pid, req, ff, 'prepare'), daemon=True).start()
+        return view(load(pid))
+
+    @app.post('/admin/cover/{pid}/auto/continue')
+    def auto_continue(pid: str, _=Depends(member)):
+        """Assisted mode: after the prompts were reviewed, generate, self-correct and assemble."""
+        ff = need_ff()
+        a = load(pid).get('auto') or {}
+        if a.get('status') != 'waiting':
+            raise HTTPException(400, 'Không có bước nào đang chờ duyệt')
+        req = PipelineRequest(**a['opts'])
+        start_pipeline(pid, req)
+        threading.Thread(target=run_pipeline, args=(pid, req, ff, 'produce'), daemon=True).start()
+        return view(load(pid))
+
+    @app.post('/admin/cover/{pid}/auto/stop')
+    def auto_stop(pid: str, _=Depends(member)):
+        with lock:
+            p = load(pid)
+            a = p.get('auto') or {}
+            if a.get('status') == 'running':
+                a['stop'] = True
+                a['step'] = 'Sẽ dừng sau bước hiện tại'
+                for seg in p['segments']:  # also end a running self-correction loop early
+                    if (seg.get('autofix') or {}).get('status') == 'running':
+                        seg['autofix']['stop'] = True
+            elif a.get('status') == 'waiting':
+                a.update(status='stopped', message='Đã huỷ ở bước duyệt')
+            save(p)
+        return view(load(pid))
+
+    @app.post('/admin/cover/{pid}/variants/run')
+    def run_variants(pid: str, req: PipelineRequest, _=Depends(member)):
+        """Batch: the same mode for every variant of this project, one after another (Muse runs one job at a time)."""
+        ff = need_ff()
+        ids = [v for v in load(pid).get('variants', []) if (root / v / 'project.json').is_file()]
+        if not ids:
+            raise HTTPException(400, 'Dự án chưa có biến thể')
+        busy = [load(v)['name'] for v in ids if (load(v).get('auto') or {}).get('status') == 'running']
+        if busy:
+            raise HTTPException(409, f'Biến thể đang chạy: {", ".join(busy)}')
+        for vid in ids:
+            start_pipeline(vid, req, 'Chờ tới lượt')
+
+        def batch():
+            for vid in ids:
+                if (load(vid).get('auto') or {}).get('stop'):
+                    with lock:
+                        q = load(vid)
+                        q['auto'].update(status='stopped', step=None, stop=False, message='Đã dừng trước khi tới lượt')
+                        save(q)
+                    continue
+                run_pipeline(vid, req, ff, 'prepare')
+        threading.Thread(target=batch, daemon=True).start()
+        return view(load(pid))
+
     preview_lock = threading.Lock()  # ponytail: one transcode at a time across projects; per-project locks if it queues
 
     @app.get('/admin/cover/{pid}/preview.mp4')
@@ -1253,11 +1495,14 @@ def install(g):
 
     @app.post('/admin/cover/{pid}/segments/{i}/write')
     async def write_prompt(pid: str, i: int, req: WriteRequest, _=Depends(member)):
+        return await write_core(pid, i, req.lang)
+
+    async def write_core(pid, i, lang):
         p = load(pid)
         seg_of(p, i)
         d = pdir(pid)
         refs, lines = cast_refs(p)
-        reply = await vision_chat(cover_prompt(p, i, req.lang, lines),
+        reply = await vision_chat(cover_prompt(p, i, lang, lines),
                                   [data_url(d / f'sheet_{i}.jpg'), data_url(d / f'grid_{i}.jpg')] + [r for r, _ in refs])
         try:
             parts = parse_sections(reply)
@@ -1526,6 +1771,10 @@ def install(g):
         try:
             p = json.loads(f.read_text('utf-8'))
             dirty = False
+            if (p.get('auto') or {}).get('status') == 'running':
+                p['auto'].update(status='error', step=None, stop=False,
+                                 message='Dịch vụ khởi động lại khi đang chạy tự động; bấm chạy lại')
+                dirty = True
             if (p.get('assembly') or {}).get('status') == 'running':
                 p['assembly'] = {'status': 'error', 'error': 'Dịch vụ khởi động lại khi đang ghép; bấm ghép lại'}
                 dirty = True
