@@ -96,3 +96,34 @@ def install(g):
             return result
         finally:
             with lock:retrying.discard(tid)
+    import webauth
+    from fastapi import Body
+    @app.post('/admin/tasks/regenerate')
+    async def regenerate(payload:dict=Body(...),_=Depends(webauth.require_role('member'))):
+        """Create new independent tasks from existing ones; optionally another account or kind."""
+        ids=payload.get('ids') or []
+        if not isinstance(ids,list) or not ids or len(ids)>200:raise HTTPException(400,'Chọn 1–200 tác vụ')
+        kind=payload.get('kind') or None
+        if kind not in (None,'image','video'):raise HTTPException(400,'Loại không hợp lệ')
+        account=payload.get('account_id') or None  # None = keep each task's account, 'auto' = let the pool pick
+        if account not in (None,'auto'):
+            acc=store.get_account(account)
+            if not acc or not acc.get('enabled',True) or not acc.get('cookies'):raise HTTPException(409,'Tài khoản không khả dụng')
+        created,errors=[],[]
+        for tid in ids:
+            try:
+                task=store.get_task(tid) if isinstance(tid,str) else None
+                if not task:raise HTTPException(404,'Không tìm thấy tác vụ')
+                with lock:
+                    # ponytail: old tasks without a saved request regenerate from the prompt only (no refs/duration)
+                    data=resolve_request(tid) if tid in requests else {'prompt':task.get('prompt') or ''}
+                target=kind or task['kind']
+                if target!=task['kind']:data.pop('model',None)
+                data['account_id']=None if account=='auto' else account or task.get('account') or data.get('account_id')
+                data.update(generation_mode='independent',sequence_id=None)
+                if target=='video':result=await g['create_video'](g['VideoRequest'](**data),_=None)
+                else:result=json.loads(g['create_image_task'](g['ImageRequest'](**data),idempotency_key=None,_=None).body)
+                store.update_task(result['id'],retry_of=tid);created.append(result['id'])
+            except HTTPException as exc:errors.append({'id':tid,'error':exc.detail})
+            except Exception as exc:errors.append({'id':tid,'error':str(exc)})  # noqa: BLE001
+        return {'created':created,'errors':errors}
