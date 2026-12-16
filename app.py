@@ -1924,12 +1924,13 @@ def extension_files():
 
 # ------------------------- 管理：任务 / 媒体 -------------------------
 @app.get("/admin/tasks")
-def admin_tasks(limit: int = 1000, account_id: str|None=None, _=Depends(webauth.require_role("viewer"))):
-    tasks=store.list_tasks(100000 if account_id else limit)
-    if account_id:tasks=[t for t in tasks if (t.get('account') or 'unassigned')==account_id][:limit]
+def admin_tasks(limit: int = 1000, offset: int = 0, account_id: str|None=None, _=Depends(webauth.require_role("viewer"))):
+    tasks=store.list_tasks(100000)
+    if account_id:tasks=[t for t in tasks if (t.get('account') or 'unassigned')==account_id]
+    total=len(tasks);offset=max(0,offset);tasks=tasks[offset:offset+max(1,min(limit,1000))]
     # api_prompt (the full prompt sent to Muse) is about half the size of a task and no list view shows it;
     # the page polls this every 10s, so it stays out of the listing.
-    return {'tasks':[dict({k:v for k,v in t.items() if k!='api_prompt'},account_label=(store.get_account(t.get('account')) or {}).get('label',t.get('account') or 'Chưa phân loại')) for t in tasks]}
+    return {'tasks':[dict({k:v for k,v in t.items() if k!='api_prompt'},account_label=(store.get_account(t.get('account')) or {}).get('label',t.get('account') or 'Chưa phân loại')) for t in tasks],'total':total}
 
 
 @app.get("/admin/tasks/{tid}/stream")

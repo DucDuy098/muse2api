@@ -57,7 +57,7 @@ async def check():
    assert (await c.request('POST','/v1/task-tools/'+newtid+'/retry',json_data={})).status_code==409
    r=await c.get('/v1/task-tools/report?statuses=failed');assert len(r.json()['items'])==1 and r.json()['items'][0]['status']=='failed'
    assert (await c.get('/v1/task-tools/report?statuses=nonsense')).status_code==400
-   listed=(await c.get('/admin/tasks')).json()['tasks'];assert listed and app.store.get_task(tid).get('api_prompt') and all('api_prompt' not in t for t in listed)
+   listed=(await c.get('/admin/tasks')).json()['tasks'];page=(await c.get('/admin/tasks?limit=1&offset=1')).json();assert page['total']==len(listed)>=2 and [t['id'] for t in page['tasks']]==[listed[1]['id']];assert listed and app.store.get_task(tid).get('api_prompt') and all('api_prompt' not in t for t in listed)
    media=(await c.get('/admin/media')).json()['media'];assert all('api_prompt' not in m for m in media);assert media[0]['name']=='video_001.mp4' and media[0]['prompt']=='once'
    app.store.delete_task(newtid);assert (await c.get('/admin/media')).json()['media'][0]['prompt']=='once'
    # Persisted sequence is reloaded; the next send still omits images.

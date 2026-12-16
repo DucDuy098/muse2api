@@ -26,6 +26,8 @@ import { api, ApiError, hasRole } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { fmtTime, type Task } from "@/lib/types";
 
+const PAGE_SIZE = 50;
+
 const STATUS_LABEL: Record<string, string> = {
   queued: "Đang chờ",
   processing: "Đang tạo",
@@ -37,17 +39,23 @@ export default function TasksPage() {
   const { me } = useAuth();
   const [tasks, setTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
+  const [page, setPage] = useState(0);
+  const [total, setTotal] = useState(0);
+  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
   const load = useCallback(async () => {
     try {
-      const data = await api.get<{ tasks: Task[] }>("/admin/tasks");
+      const data = await api.get<{ tasks: Task[]; total: number }>(`/admin/tasks?limit=${PAGE_SIZE}&offset=${page * PAGE_SIZE}`);
       setTasks(data.tasks);
+      setTotal(data.total);
+      // the last page emptied (deletes elsewhere): step back to one that still has rows
+      if (data.tasks.length === 0 && page > 0) setPage(Math.max(0, Math.ceil(data.total / PAGE_SIZE) - 1));
     } catch (err) {
       toast.error(err instanceof ApiError ? err.message : "Không tải được danh sách tác vụ");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [page]);
 
   useEffect(() => {
     load();
@@ -175,6 +183,20 @@ export default function TasksPage() {
           </TableBody>
         </Table>
       </div>
+      {total > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-muted-foreground">
+          <span>
+            {page * PAGE_SIZE + 1}–{Math.min(total, (page + 1) * PAGE_SIZE)} / {total} tác vụ
+          </span>
+          <div className="flex items-center gap-1">
+            <Button size="sm" variant="outline" disabled={page === 0} onClick={() => setPage(0)} aria-label="Trang đầu">«</Button>
+            <Button size="sm" variant="outline" disabled={page === 0} onClick={() => setPage((p) => p - 1)}>Trước</Button>
+            <span className="px-2">Trang {page + 1}/{pages}</span>
+            <Button size="sm" variant="outline" disabled={page >= pages - 1} onClick={() => setPage((p) => p + 1)}>Sau</Button>
+            <Button size="sm" variant="outline" disabled={page >= pages - 1} onClick={() => setPage(pages - 1)} aria-label="Trang cuối">»</Button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
