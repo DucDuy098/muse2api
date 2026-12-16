@@ -410,6 +410,12 @@ def test_motion_compare_flags_timing_pose_faces_hands_camera():
     r = mt.compare(series(early), series(late))
     assert r['summary']['motion_corr'] < 0 and any('nhịp chuyển động' in x for x in r['issues'])
     assert mt.compare(series(early), series(early))['ok']
+    bit_late = [0.0] + [0.001] * 3 + early[1:-3]  # same motion 0.375s late: within MAX_LAG
+    r = mt.compare(series(early), series(bit_late))
+    assert r['summary']['motion_corr'] > 0.9 and r['summary']['motion_lag'] == 0.38 and r['ok']
+    no_shoulder = [[x, y, 0.1 if j in (1, 2) else v] for j, (x, y, v) in enumerate(base)]
+    assert mt.pose_gap(base, no_shoulder) is None  # hands over the lens: no shoulder width, no reading
+    assert mt.compare(series(early, hands=[2] * 33), series(early, hands=[2] * 33))['summary']['hands_closeup']
 
     n = 33
     lost = [1] * 8 + [0] * 8 + [1] * 17          # face gone 1.0–2.0s
@@ -478,7 +484,10 @@ def test_score_take_and_judge_parsing():
     track = {'status': 'done', 'issues': ['mất mặt ở 1.0–2.0s'],
              'summary': {'motion_corr': 0.1, 'pose_mean': 0.85}}
     s = vc.score_take(check, track)
-    assert [p['delta'] for p in s['parts']] == [-25, -20, -20, -30, -15] and s['score'] == s['auto'] == 0
+    assert [p['delta'] for p in s['parts']] == [-25, -20, -20, -15, -15] and s['score'] == s['auto'] == 5
+    closeup = {'status': 'done', 'summary': {'motion_corr': 0.9, 'hands_closeup': True},
+               'issues': ['số bàn tay khác gốc ở 1.0–2.0s', 'người lệch vị trí trong khung 20% khung hình', 'mất mặt ở 1.0–2.0s']}
+    assert [p['delta'] for p in vc.score_take(None, closeup)['parts']] == [-15]  # hands over the lens: count/place are noise
     s = vc.score_take({'issues': ['độ phân giải thấp (360×640)']}, None, review)
     assert (s['auto'], s['judge'], s['score'], s['motion']) == (90, 5, 50, False)  # no tracking: capped at Muse's mark
     good = {'status': 'done', 'issues': [], 'summary': {'motion_corr': 0.9, 'pose_mean': 0.1}}

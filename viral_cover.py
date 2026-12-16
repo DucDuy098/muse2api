@@ -456,9 +456,12 @@ def score_take(check=None, track=None, judge=None):
         if s.get('motion_corr') is not None and s['motion_corr'] < 0.6:
             parts.append((f'nhịp chuyển động tương quan {s["motion_corr"]:.2f}', -round((0.6 - s['motion_corr']) * 40)))
         if s.get('pose_mean') is not None and s['pose_mean'] > 0.35:
-            parts.append((f'tư thế lệch {s["pose_mean"]:.2f} vai', -min(30, round((s['pose_mean'] - 0.35) * 60))))
+            # ponytail: 30 per shoulder width; at 60 nearly every real take hit the -30 cap and pose stopped ranking
+            parts.append((f'tư thế lệch {s["pose_mean"]:.2f} vai', -min(30, round((s['pose_mean'] - 0.35) * 30))))
+        # hands over the lens hide the body: hand counts and body placement then read as noise
+        skip = ('số bàn tay', 'người lệch vị trí') if s.get('hands_closeup') else ()
         for issue in track.get('issues', []):
-            pen = next((p for k, p in TRACK_PENALTY if issue.startswith(k)), 0)
+            pen = next((p for k, p in TRACK_PENALTY if issue.startswith(k) and k not in skip), 0)
             if pen:
                 parts.append((issue, -pen))
     auto = max(0, 100 + sum(d for _, d in parts))
