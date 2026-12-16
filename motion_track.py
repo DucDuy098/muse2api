@@ -4,6 +4,7 @@ sampled on a fixed clock, then a source-vs-take comparison with plain-language i
 MediaPipe and OpenCV are imported lazily: the rest of the app runs without them. Model files are the official
 MediaPipe ones, downloaded once into `model_dir`."""
 import math
+import statistics
 import subprocess
 import threading
 from pathlib import Path
@@ -35,7 +36,7 @@ FLOW_NOISE = 0.002       # flow spread below this is encoder noise: no timing to
 STILL, MOVING = 0.005, 0.02  # mean flow of a near-still clip / of a clearly moving one
 MAX_LAG = 0.5            # seconds a take may run early/late before timing counts as different
 POSE_COVER_MIN = 0.5     # share of both-visible frames with shoulders in view; below, pose numbers are noise
-HANDS_CLOSEUP = 0.5      # share of source frames with hands: a hands-to-camera shot hides the body
+HANDS_CLOSEUP = 0.3      # share of source frames with hands (the detector misses hands filling the lens): a hands-to-camera shot hides the body
 
 _dl_lock = threading.Lock()
 
@@ -150,17 +151,20 @@ def pearson(x, y):
 
 
 def _norm_pose(p):
-    """Visible joints re-expressed relative to the body: centred on their mean, scaled by shoulder width
-    (both must be visible). Returns ({joint: (x, y)}, centre) or None."""
-    pts = {j: (x, y) for j, (x, y, vis) in enumerate(p) if vis >= VISIBLE}
+    """Visible joints re-expressed relative to the body: centred between the shoulders, scaled by shoulder
+    width (both must be visible). Returns ({joint: (x, y)}, centre) or None."""
+    pts = {j: (x, y) for j, (x, y, vis) in enumerate(p) if vis >= VISIBLE and -0.05 <= x <= 1.05 and -0.05 <= y <= 1.05}
     # both shoulders (indexes into JOINTS: 1, 2) or no reading: with hands over the lens MediaPipe
     # guesses a few joints and the spread-based scale turned that into 2+ shoulder widths of "pose gap"
-    if len(pts) < 5 or 1 not in pts or 2 not in pts:
+    if 1 not in pts or 2 not in pts:
         return None
-    cx = sum(x for x, _ in pts.values()) / len(pts)
-    cy = sum(y for _, y in pts.values()) / len(pts)
     scale = math.dist(pts[1], pts[2])
     if scale < 1e-3:
+        return None
+    cx, cy = (pts[1][0] + pts[2][0]) / 2, (pts[1][1] + pts[2][1]) / 2
+    # hips/knees/ankles (index 7+) hidden in a selfie still come back "visible", even above the shoulders
+    pts = {j: xy for j, xy in pts.items() if j < 7 or xy[1] > cy + 0.5 * scale}
+    if len(pts) < 5:
         return None
     return {j: ((x - cx) / scale, (y - cy) / scale) for j, (x, y) in pts.items()}, (cx, cy)
 
@@ -205,8 +209,9 @@ def compare(src, take):
     pose_cover = round(len(have) / both, 2) if both else None
     if both and len(have) < POSE_COVER_MIN * both:
         have = []  # too few clean readings to say anything about pose or placement
-    pose_mean = round(sum(shape[k] for k in have) / len(have), 3) if have else None
-    place_mean = round(sum(place[k] for k in have) / len(have), 3) if have else None
+    # median: a few misread frames (2+ shoulder widths) used to set the whole take's pose score
+    pose_mean = round(statistics.median(shape[k] for k in have), 3) if have else None
+    place_mean = round(statistics.median(place[k] for k in have), 3) if have else None
     worst = max(have, key=lambda k: shape[k]) if have else None
     sf, tf = src['flow'][1:n], take['flow'][1:n]
     spread = lambda x: math.sqrt(sum((a - sum(x) / len(x)) ** 2 for a in x) / len(x)) if x else 0
