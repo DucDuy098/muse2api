@@ -1,0 +1,138 @@
+"use client";
+
+import { useRef, useState } from "react";
+import { api } from "@/lib/api";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+
+export interface TextItem { text: string; start: number; end: number; position: "top" | "center" | "bottom"; style: "caption" | "title" | "cta" }
+export interface Finish {
+  keep_audio: boolean; size: "720" | "1080"; texts: TextItem[];
+  voice: { offset: number; volume: number; duck: boolean } | null;
+}
+export interface VoiceFile { file: string; name: string; duration: number }
+
+const STYLE_LABELS = { caption: "Phụ đề", title: "Tiêu đề", cta: "CTA" } as const;
+const POS_LABELS = { top: "Trên", center: "Giữa", bottom: "Dưới" } as const;
+const sel = "h-8 rounded-md border border-input bg-transparent px-2 text-sm";
+
+/** Final touches applied when assembling: output size, text/CTA overlays, voice-over mixed over the soundtrack. */
+export function FinishPanel({ pid, duration, hasAudio, portrait, finish, voice, disabled, run, fileUrl }: {
+  pid: string; duration: number; hasAudio: boolean; portrait: boolean;
+  finish?: Partial<Finish> | null; voice?: VoiceFile | null; disabled: boolean; fileUrl: (name: string) => string;
+  run: (key: string, fn: () => Promise<unknown>, ok?: string) => void;
+}) {
+  const [keepAudio, setKeepAudio] = useState(finish?.keep_audio ?? false);
+  const [size, setSize] = useState<Finish["size"]>(finish?.size ?? "720");
+  const [texts, setTexts] = useState<TextItem[]>(finish?.texts ?? []);
+  const [useVoice, setUseVoice] = useState(finish ? !!finish.voice : true);
+  const [vo, setVo] = useState(finish?.voice ?? { offset: 0, volume: 1, duck: true });
+  const fileRef = useRef<HTMLInputElement>(null);
+  const big = portrait ? "1080×1920" : "1920×1080";
+  const small = portrait ? "720×1280" : "1280×720";
+
+  const edit = (k: number, patch: Partial<TextItem>) => setTexts((t) => t.map((x, j) => (j === k ? { ...x, ...patch } : x)));
+  const uploadVoice = () => {
+    const f = fileRef.current?.files?.[0];
+    if (!f) return;
+    const form = new FormData();
+    form.append("file", f);
+    run("voice", async () => {
+      const res = await fetch(`${api.base}/admin/cover/${pid}/voice`, { method: "POST", body: form, credentials: "include" });
+      const body = await res.json();
+      if (!res.ok) throw new Error(body.detail || res.statusText);
+      if (fileRef.current) fileRef.current.value = "";
+      return body;
+    }, "Đã tải file lồng tiếng");
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center gap-4">
+        <label className="flex items-center gap-2">Kích thước xuất
+          <select className={sel} value={size} onChange={(e) => setSize(e.target.value as Finish["size"])}>
+            <option value="720">{small} (như Muse)</option>
+            <option value="1080">{big} (phóng to)</option>
+          </select>
+        </label>
+        {size === "1080" && <span className="text-xs text-muted-foreground">Muse chỉ xuất ~720p: bản {big} là phóng to, không thêm chi tiết.</span>}
+      </div>
+      {hasAudio && (
+        <label className="flex items-center gap-2">
+          <input type="checkbox" checked={keepAudio} onChange={(e) => setKeepAudio(e.target.checked)} />
+          Dùng lại âm thanh của video gốc (khớp nhịp) — chỉ khi bạn có quyền dùng âm thanh này
+        </label>
+      )}
+
+      <div className="space-y-2">
+        <div className="font-medium">Chữ và CTA</div>
+        {texts.length === 0 && <div className="text-xs text-muted-foreground">Chưa có chữ. Thêm phụ đề, tiêu đề hoặc lời kêu gọi (CTA) hiện theo giây.</div>}
+        {texts.map((x, k) => (
+          <div key={k} className="flex flex-wrap items-center gap-2">
+            <Input value={x.text} maxLength={300} placeholder="Nội dung chữ" className="w-72"
+              onChange={(e) => edit(k, { text: e.target.value })} />
+            <Input type="number" step={0.1} min={0} max={duration} value={x.start} className="w-20" aria-label="Bắt đầu (giây)"
+              onChange={(e) => edit(k, { start: Number(e.target.value) })} />
+            <span>→</span>
+            <Input type="number" step={0.1} min={0} max={duration} value={x.end} className="w-20" aria-label="Kết thúc (giây)"
+              onChange={(e) => edit(k, { end: Number(e.target.value) })} />
+            <span className="text-xs text-muted-foreground">giây</span>
+            <select className={sel} value={x.style} aria-label="Kiểu chữ" onChange={(e) => edit(k, { style: e.target.value as TextItem["style"] })}>
+              {Object.entries(STYLE_LABELS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+            </select>
+            <select className={sel} value={x.position} aria-label="Vị trí" onChange={(e) => edit(k, { position: e.target.value as TextItem["position"] })}>
+              {Object.entries(POS_LABELS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+            </select>
+            <Button size="sm" variant="outline" onClick={() => setTexts((t) => t.filter((_, j) => j !== k))}>Xoá</Button>
+            {x.end <= x.start && <span className="text-xs text-destructive">kết thúc phải sau bắt đầu</span>}
+          </div>
+        ))}
+        <div className="flex gap-2">
+          <Button size="sm" variant="outline" onClick={() => setTexts((t) => [...t, { text: "", start: 0, end: Math.min(3, duration), position: "bottom", style: "caption" }])}>Thêm phụ đề</Button>
+          <Button size="sm" variant="outline" onClick={() => setTexts((t) => [...t, { text: "", start: Math.max(0, duration - 3), end: duration, position: "bottom", style: "cta" }])}>Thêm CTA cuối video</Button>
+        </div>
+      </div>
+
+      <div className="space-y-2">
+        <div className="font-medium">Lồng tiếng</div>
+        {voice ? (
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              <label className="flex items-center gap-1"><input type="checkbox" checked={useVoice} onChange={(e) => setUseVoice(e.target.checked)} />Dùng</label>
+              <span className="truncate max-w-60" title={voice.name}>{voice.name}</span>
+              <span className="text-muted-foreground tabular-nums">{voice.duration.toFixed(1)}s</span>
+              <audio src={fileUrl(voice.file)} controls className="h-8" />
+              <Button size="sm" variant="outline" onClick={() => run("voicedel", () => api.delete(`/admin/cover/${pid}/voice`), "Đã xoá file lồng tiếng")}>Xoá</Button>
+            </div>
+            {useVoice && (
+              <div className="flex flex-wrap items-center gap-3 text-sm">
+                <label className="flex items-center gap-1">Bắt đầu ở giây
+                  <Input type="number" step={0.1} min={0} max={duration} value={vo.offset} className="w-20" onChange={(e) => setVo({ ...vo, offset: Number(e.target.value) })} />
+                </label>
+                <label className="flex items-center gap-1">Âm lượng
+                  <input type="range" min={0} max={2} step={0.1} value={vo.volume} onChange={(e) => setVo({ ...vo, volume: Number(e.target.value) })} />
+                  <span className="tabular-nums w-10">{Math.round(vo.volume * 100)}%</span>
+                </label>
+                <label className="flex items-center gap-1"><input type="checkbox" checked={vo.duck} onChange={(e) => setVo({ ...vo, duck: e.target.checked })} />Giảm nhạc nền khi có giọng</label>
+                {vo.offset + voice.duration > duration && <span className="text-xs text-amber-600">Giọng dài hơn video, phần thừa bị cắt</span>}
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2">
+            <Input ref={fileRef} type="file" accept=".mp3,.wav,.m4a,.aac,.ogg,audio/*" className="w-72" />
+            <Button size="sm" variant="outline" onClick={uploadVoice}>Tải lên</Button>
+            <span className="text-xs text-muted-foreground">MP3/WAV/M4A/AAC/OGG ≤ 30 MB — giọng đọc bạn thu hoặc tạo ở nơi khác</span>
+          </div>
+        )}
+      </div>
+
+      <Button disabled={disabled || texts.some((x) => x.text.trim() && x.end <= x.start)}
+        onClick={() => run("asm", () => api.post(`/admin/cover/${pid}/assemble`, {
+          keep_audio: keepAudio, size, texts: texts.filter((x) => x.text.trim()), voice: voice && useVoice ? vo : null,
+        }))}>
+        Ghép bản cover
+      </Button>
+    </div>
+  );
+}

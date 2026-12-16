@@ -1,6 +1,7 @@
 import json
 import math
 import subprocess
+import time
 from array import array
 from types import SimpleNamespace
 
@@ -507,3 +508,55 @@ def test_autofix_loop_revises_until_target_then_respects_limits(tmp_path):
     af = run(target=100, rounds=3)['autofix']  # best take (80) is below 100, but no take left
     assert af['log'][0] == {'round': 0, 'task_id': seg['attempts'][1]['task_id'], 'score': 80}
     assert 'giới hạn 2' in af['message'] and len(calls['videos']) == 2
+
+
+def test_overlay_ass_styles_positions_and_escaping():
+    ass = vc.overlay_ass([
+        {'text': 'Mua {ngay}' + '\\' + 'x\nđi', 'start': 5.5, 'end': 8, 'style': 'cta'},  # braces/backslash dropped
+        {'text': 'Tiêu đề', 'start': 0, 'end': 2.25, 'position': 'top', 'style': 'title'},
+        {'text': '   ', 'start': 0, 'end': 1},          # empty: skipped
+        {'text': 'ngược', 'start': 3, 'end': 2},         # ends before it starts: skipped
+    ], 1080, 1920)
+    assert 'PlayResX: 1080' in ass and 'PlayResY: 1920' in ass
+    assert 'Style: cta,Arial,96,&H00000000,&H00000000,&H0000D7FF,&H0000D7FF,-1' in ass  # black text on a yellow box
+    events = [l for l in ass.splitlines() if l.startswith('Dialogue')]
+    assert events == [r'Dialogue: 0,0:00:05.50,0:00:08.00,cta,,0,0,0,,{\fad(150,150)}Mua ngayx\Nđi',
+                      r'Dialogue: 0,0:00:00.00,0:00:02.25,title,,0,0,0,,{\an8\fad(150,150)}Tiêu đề']
+
+
+@needs_ff
+def test_assemble_with_texts_voice_and_1080(tmp_path):
+    c, _ = make_client(tmp_path)
+    src = tmp_path / 'in.mp4'
+    make_source(src)
+    pid = c.post('/admin/cover', files={'file': ('in.mp4', src.read_bytes(), 'video/mp4')}).json()['id']
+    for i in range(2):
+        c.post(f'/admin/cover/{pid}/segments/{i}/write', json={})
+    c.post(f'/admin/cover/{pid}/generate', json={})
+
+    bad = c.post(f'/admin/cover/{pid}/voice', files={'file': ('v.txt', b'hi', 'text/plain')})
+    assert bad.status_code == 400
+    bad = c.post(f'/admin/cover/{pid}/voice', files={'file': ('v.mp3', b'not audio', 'audio/mpeg')})
+    assert bad.status_code == 400 and not list((tmp_path / 'cover' / pid).glob('voice*'))
+    assert c.post(f'/admin/cover/{pid}/assemble', json={'voice': {}}).status_code == 400  # nothing uploaded
+
+    voice = tmp_path / 'voice.wav'  # 2s voice, shorter than the 12s cover: must not stall the ducking filter
+    subprocess.run([FF, '-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=f=900:d=2', str(voice)], check=True)
+    p = c.post(f'/admin/cover/{pid}/voice', files={'file': ('Giọng đọc.wav', voice.read_bytes(), 'audio/wav')}).json()
+    assert p['voice'] == {'file': 'voice.wav', 'name': 'Giọng đọc.wav', 'duration': 2.0}
+
+    body = {'size': '1080', 'texts': [{'text': 'Mua ngay', 'start': 9, 'end': 12, 'style': 'cta'}],
+            'voice': {'offset': 1.5, 'volume': 1.2, 'duck': True}}
+    assert c.post(f'/admin/cover/{pid}/assemble', json=body).status_code == 200
+    for _ in range(120):
+        p = c.get(f'/admin/cover/{pid}').json()
+        if p['assembly']['status'] != 'running':
+            break
+        time.sleep(0.25)
+    assert p['assembly']['status'] == 'done', p['assembly']
+    info = vc.probe_info(FF, tmp_path / 'media' / p['assembly']['filename'])
+    assert (info['width'], info['height'], info['has_audio']) == (1080, 1920, True) and abs(info['duration'] - 12) < 0.2
+    assert p['finish']['texts'][0]['text'] == 'Mua ngay' and p['finish']['voice']['offset'] == 1.5
+
+    assert c.delete(f'/admin/cover/{pid}/voice').json()['voice'] is None
+    assert not list((tmp_path / 'cover' / pid).glob('voice*'))

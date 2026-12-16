@@ -30,14 +30,16 @@ TIERS = ('micro', 'strong')
 VAGUE_WORDS = ('cao cấp', 'sang trọng', 'tuyệt đẹp', 'điện ảnh', 'đầy cảm xúc', 'mượt mà', 'siêu thực', '8k',
                'đẹp lung linh', 'ấn tượng', 'cinematic', 'stunning', 'breathtaking', 'masterpiece', 'ultra realistic',
                'hyper realistic', 'beautiful', 'amazing', 'epic', 'high quality')
-FILE_RE = re.compile(r'^[a-z0-9_]+\.(jpg|png|mp4|mov|webm|m4v)$')
+FILE_RE = re.compile(r'^[a-z0-9_]+\.(jpg|png|mp4|mov|webm|m4v|mp3|wav|m4a|aac|ogg)$')
+AUDIO_EXTS = {'.mp3', '.wav', '.m4a', '.aac', '.ogg'}
+MAX_VOICE = 30 * 1024 * 1024
 PID_RE = re.compile(r'^[a-f0-9]{12}$')
 
 
 # ---------------- measuring ----------------
 
-def run(ff, args, binary=False):
-    out = subprocess.run([ff, '-hide_banner', '-nostdin', '-v', 'error', *args], capture_output=True)
+def run(ff, args, binary=False, cwd=None):
+    out = subprocess.run([ff, '-hide_banner', '-nostdin', '-v', 'error', *args], capture_output=True, cwd=cwd)
     if out.returncode != 0:
         tail = [x for x in out.stderr.decode('utf-8', 'replace').splitlines() if x.strip()][-1:] or ['ffmpeg lỗi']
         raise RuntimeError('ffmpeg: ' + tail[0])
@@ -558,15 +560,70 @@ def target_size(info):
     return (720, 1280) if h > w else ((1280, 720) if w > h else (720, 720))
 
 
-def assemble(ff, media_dir, src, info, clips, keep_audio):
-    """clips: [(media filename, segment length)]. Trims each generated clip to its source segment length
-    so the cover keeps the original timing (and beat sync when the source audio is kept)."""
-    from film_merge import probe
+def audio_duration(ff, path):
+    err = subprocess.run([ff, '-hide_banner', '-nostdin', '-i', str(path)], capture_output=True, text=True,
+                         encoding='utf-8', errors='replace').stderr
+    m = re.search(r'Duration: (\d+):(\d+):(\d+(?:\.\d+)?)', err)
+    if not m or not re.search(r'Stream #\S+.*Audio:', err):
+        raise ValueError('Không đọc được file âm thanh')
+    return round(int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)), 3)
+
+
+def output_size(info, size='720'):
+    """Output frame: Muse's 720p size, or 1.5× it (1080×1920 for portrait) — an upscale, Muse renders ~720p."""
     w, h = target_size(info)
+    return (w * 3 // 2, h * 3 // 2) if size == '1080' else (w, h)
+
+
+# ASS colours are &HAABBGGRR
+TEXT_STYLES = {  # name: (size × height, bold, text colour, outline/box colour, border style, alignment, margin × height)
+    'caption': (0.042, 0, '&H00FFFFFF', '&H00000000', 1, 2, 0.14),
+    'title': (0.052, 1, '&H00FFFFFF', '&H00000000', 1, 8, 0.10),
+    'cta': (0.050, 1, '&H00000000', '&H0000D7FF', 3, 2, 0.20),  # black on a yellow box
+}
+POSITIONS = {'top': 8, 'center': 5, 'bottom': 2}
+
+
+def _ass_time(t):
+    t = max(0.0, t)
+    return f'{int(t // 3600)}:{int(t % 3600 // 60):02d}:{t % 60:05.2f}'
+
+
+def overlay_ass(texts, w, h):
+    """Captions, titles and CTAs as an ASS script sized to the output frame (rendered by ffmpeg's libass)."""
+    lines = ['[Script Info]', 'ScriptType: v4.00+', f'PlayResX: {w}', f'PlayResY: {h}', 'WrapStyle: 0', '',
+             '[V4+ Styles]',
+             'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, '
+             'Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, '
+             'MarginR, MarginV, Encoding']
+    for name, (size, bold, text, edge, border, align, margin) in TEXT_STYLES.items():
+        pad = round(h * (0.012 if border == 3 else 0.004))
+        lines.append(f'Style: {name},Arial,{round(h * size)},{text},{text},{edge},{edge},{-1 if bold else 0},0,0,0,100,100,0,0,'
+                     f'{border},{pad},0,{align},{round(w * 0.08)},{round(w * 0.08)},{round(h * margin)},1')
+    lines += ['', '[Events]', 'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text']
+    for x in texts:
+        body = re.sub(r'[{}\\]', '', x['text'].strip()).replace('\r', '').replace('\n', '\\N')
+        if not body or x['end'] <= x['start']:
+            continue
+        style = x.get('style') if x.get('style') in TEXT_STYLES else 'caption'
+        pos = POSITIONS.get(x.get('position') or '', None)
+        tags = '{' + (f'\\an{pos}' if pos else '') + '\\fad(150,150)}'
+        lines.append(f'Dialogue: 0,{_ass_time(x["start"])},{_ass_time(x["end"])},{style},,0,0,0,,{tags}{body}')
+    return '\n'.join(lines) + '\n'
+
+
+def assemble(ff, media_dir, src, info, clips, keep_audio, size='720', texts=None, voice=None):
+    """clips: [(media filename, segment length)]. Trims each generated clip to its source segment length
+    so the cover keeps the original timing (and beat sync when the source audio is kept).
+    texts: overlay items (see overlay_ass); voice: {'path', 'offset' s, 'volume', 'duck'} mixed over the soundtrack,
+    which is turned down while the voice speaks when duck is set."""
+    import tempfile
+    from film_merge import probe
+    w, h = output_size(info, size)
     source_audio = keep_audio and info.get('has_audio')
     args, filters, idx = ['-y'], [], 0
     for i, (name, length) in enumerate(clips):
-        path = Path(media_dir) / name
+        path = Path(media_dir).resolve() / name  # absolute: ffmpeg runs in a temp dir
         dur, has_audio = probe(ff, path)
         use = min(dur, length)
         args += ['-t', f'{use:.3f}', '-i', str(path)]
@@ -586,16 +643,38 @@ def assemble(ff, media_dir, src, info, clips, keep_audio):
     n = len(clips)
     if source_audio:
         filters.append(''.join(f'[v{i}]' for i in range(n)) + f'concat=n={n}:v=1:a=0[vc]')
-        args += ['-i', str(src)]
-        audio_map = f'{idx}:a:0'
+        args += ['-i', str(Path(src).resolve())]
+        filters.append(f'[{idx}:a:0]aresample=48000,aformat=channel_layouts=stereo[ac]')
+        idx += 1
     else:
         filters.append(''.join(f'[v{i}][a{i}]' for i in range(n)) + f'concat=n={n}:v=1:a=1[vc][ac]')
-        audio_map = '[ac]'
+    video, audio = '[vc]', '[ac]'
+    if voice:
+        args += ['-i', str(Path(voice['path']).resolve())]
+        ms = round(max(0.0, voice.get('offset', 0)) * 1000)
+        filters.append(f'[{idx}:a:0]aresample=48000,aformat=channel_layouts=stereo,adelay={ms}|{ms},'
+                       f'volume={voice.get("volume", 1.0):.2f},apad,asplit=2[vo1][vo2]')  # apad: sidechain must not end before the soundtrack
+        idx += 1
+        if voice.get('duck', True):  # soundtrack drops ~10 dB under the voice, comes back 0.4s after it
+            filters.append('[ac][vo1]sidechaincompress=threshold=0.03:ratio=8:attack=20:release=400[bd]')
+            filters.append('[bd][vo2]amix=inputs=2:duration=first:normalize=0[am]')
+        else:
+            filters.append('[vo1]anullsink')
+            filters.append('[ac][vo2]amix=inputs=2:duration=first:normalize=0[am]')
+        audio = '[am]'
+    texts = [x for x in (texts or []) if x.get('text', '').strip()]
+    if texts:
+        # ponytail: relative .ass path via cwd, avoids escaping Windows "C:\" inside the filter graph
+        filters.append('[vc]subtitles=overlay.ass[vt]')
+        video = '[vt]'
     name = time.strftime('cover_%Y%m%d_%H%M%S') + '.mp4'
-    args += ['-filter_complex', ';'.join(filters), '-map', '[vc]', '-map', audio_map, '-shortest',
+    args += ['-filter_complex', ';'.join(filters), '-map', video, '-map', audio, '-shortest',
              '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-c:a', 'aac', '-b:a', '160k',
-             '-movflags', '+faststart', str(Path(media_dir) / name)]
-    run(ff, args)
+             '-movflags', '+faststart', str(Path(media_dir).resolve() / name)]
+    with tempfile.TemporaryDirectory(dir=media_dir, prefix='.cover_') as tmp:
+        if texts:
+            Path(tmp, 'overlay.ass').write_text(overlay_ass(texts, w, h), encoding='utf-8')
+        run(ff, args, cwd=tmp)
     return name
 
 
@@ -772,8 +851,23 @@ def install(g):
         characters: list[str] = Field(default=[], max_length=3)
         product: str | None = Field(default=None, max_length=100)
 
+    class TextItem(BaseModel):
+        text: str = Field(max_length=300)
+        start: float = Field(ge=0, le=MAX_DURATION)
+        end: float = Field(ge=0, le=MAX_DURATION)
+        position: str = Field(default='bottom', pattern='^(top|center|bottom)$')
+        style: str = Field(default='caption', pattern='^(caption|title|cta)$')
+
+    class VoiceOptions(BaseModel):
+        offset: float = Field(default=0.0, ge=0, le=MAX_DURATION)  # seconds into the cover where the voice starts
+        volume: float = Field(default=1.0, ge=0, le=3)
+        duck: bool = True  # turn the soundtrack down while the voice speaks
+
     class AssembleRequest(BaseModel):
         keep_audio: bool = False
+        size: str = Field(default='720', pattern='^(720|1080)$')
+        texts: list[TextItem] = Field(default=[], max_length=30)
+        voice: VoiceOptions | None = None  # None = no voice-over even if one was uploaded
 
     class ScoreRequest(BaseModel):
         task_id: str | None = Field(default=None, max_length=100)
@@ -1353,6 +1447,43 @@ def install(g):
             threading.Thread(target=chain_worker, args=(pid, later, req.lang, req.account_id, ff), daemon=True).start()
         return view(load(pid))
 
+    @app.post('/admin/cover/{pid}/voice')
+    async def upload_voice(pid: str, file: UploadFile = File(...), _=Depends(member)):
+        """Voice-over recorded or made elsewhere (MP3/WAV/M4A/AAC/OGG ≤ 30 MB), mixed in when assembling."""
+        ext = Path(file.filename or '').suffix.lower()
+        if ext not in AUDIO_EXTS:
+            raise HTTPException(400, 'Chỉ nhận MP3, WAV, M4A, AAC, OGG')
+        ff = need_ff()
+        d = pdir(pid)
+        data = await file.read(MAX_VOICE + 1)
+        if len(data) > MAX_VOICE:
+            raise HTTPException(400, 'File lồng tiếng tối đa 30 MB')
+        tmp = d / ('voice_tmp' + ext)
+        tmp.write_bytes(data)
+        try:
+            dur = audio_duration(ff, tmp)
+        except ValueError as exc:
+            tmp.unlink(missing_ok=True)
+            raise HTTPException(400, str(exc))
+        with lock:
+            p = load(pid)
+            for old in d.glob('voice.*'):
+                old.unlink()
+            tmp.replace(d / ('voice' + ext))
+            p['voice'] = {'file': 'voice' + ext, 'name': (file.filename or '')[:120], 'duration': dur}
+            save(p)
+        return view(p)
+
+    @app.delete('/admin/cover/{pid}/voice')
+    def delete_voice(pid: str, _=Depends(member)):
+        with lock:
+            p = load(pid)
+            for old in pdir(pid).glob('voice.*'):
+                old.unlink()
+            p['voice'] = None
+            save(p)
+        return view(p)
+
     @app.post('/admin/cover/{pid}/assemble')
     def assemble_cover(pid: str, req: AssembleRequest, _=Depends(member)):
         ff = need_ff()
@@ -1366,18 +1497,26 @@ def install(g):
                 if not chosen:
                     raise HTTPException(400, f'Đoạn {i + 1} chưa có video tạo xong')
                 clips.append((chosen['filename'], round(seg['end'] - seg['start'], 3)))
-            p['assembly'] = {'status': 'running', 'keep_audio': req.keep_audio}
+            voice = None
+            if req.voice:
+                if not p.get('voice'):
+                    raise HTTPException(400, 'Chưa tải file lồng tiếng lên')
+                voice = {'path': pdir(pid) / p['voice']['file'], **req.voice.model_dump()}
+            finish = req.model_dump()
+            p['finish'] = finish  # remembered for the next assembly
+            p['assembly'] = {'status': 'running', 'keep_audio': req.keep_audio, 'size': req.size}
             save(p)
 
         def work():
             try:
-                name = assemble(ff, CFG.media_dir, pdir(pid) / p['source'], p['info'], clips, req.keep_audio)
+                name = assemble(ff, CFG.media_dir, pdir(pid) / p['source'], p['info'], clips, req.keep_audio,
+                                req.size, finish['texts'], voice)
                 result = {'status': 'done', 'filename': name, 'url': g['media_url'](name)}
             except Exception as exc:
                 result = {'status': 'error', 'error': str(exc) or type(exc).__name__}
             with lock:
                 q = load(pid)
-                q['assembly'] = {**result, 'keep_audio': req.keep_audio}
+                q['assembly'] = {**result, 'keep_audio': req.keep_audio, 'size': req.size}
                 save(q)
         threading.Thread(target=work, daemon=True).start()
         return view(load(pid))

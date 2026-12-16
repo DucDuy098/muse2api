@@ -12,6 +12,7 @@ import { Input } from "@/components/ui/input";
 import { ComparePlayer } from "@/components/compare-player";
 import { MotionReport, type MotionTrack } from "@/components/motion-report";
 import { AutofixPanel, ScoreView, type Autofix, type TakeScore } from "@/components/autofix-panel";
+import { FinishPanel, type Finish, type VoiceFile } from "@/components/finish-panel";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
@@ -31,7 +32,8 @@ interface Project {
   audio: { silent: boolean; bpm: number | null; beat: number | null; peaks: { t: number; db: number }[] } | null;
   frames: { name: string; t: number }[];
   segments: Segment[];
-  assembly: { status: string; filename?: string; url?: string; error?: string; keep_audio?: boolean } | null;
+  assembly: { status: string; filename?: string; url?: string; error?: string; keep_audio?: boolean; size?: string } | null;
+  finish?: Finish | null; voice?: VoiceFile | null;
   cast: { characters: string[]; product: string | null };
   cast_lines: { kind: "character" | "product"; id: string; name: string; images: number[]; dropped: number }[];
   limits: { max_attempts: number; budget: number }; used: number;
@@ -50,7 +52,6 @@ export default function CoverPage() {
   const [lang, setLang] = useState<"vi" | "en">("vi");
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [accountId, setAccountId] = useState("auto");
-  const [keepAudio, setKeepAudio] = useState(false);
   const [issues, setIssues] = useState<Record<number, string>>({});
   const [chars, setChars] = useState<LibraryCharacter[]>([]);
   const [products, setProducts] = useState<LibraryCharacter[]>([]);
@@ -469,18 +470,12 @@ export default function CoverPage() {
           <Card>
             <CardHeader><CardTitle className="text-base">Ghép bản cover</CardTitle></CardHeader>
             <CardContent className="space-y-3 text-sm">
-              <p className="text-muted-foreground">Mỗi đoạn được cắt về đúng độ dài đoạn gốc rồi nối lại ({p.info.height > p.info.width ? "720×1280" : "1280×720"}, 24fps). Bản ghép nằm trong Thư viện.</p>
-              {p.info.has_audio && (
-                <label className="flex items-center gap-2">
-                  <input type="checkbox" checked={keepAudio} onChange={(e) => setKeepAudio(e.target.checked)} />
-                  Dùng lại âm thanh của video gốc (khớp nhịp) — chỉ khi bạn có quyền dùng âm thanh này
-                </label>
-              )}
+              <p className="text-muted-foreground">Mỗi đoạn được cắt về đúng độ dài đoạn gốc rồi nối lại (24fps), thêm chữ và giọng lồng nếu có. Bản ghép nằm trong Thư viện.</p>
+              <FinishPanel key={p.id} pid={p.id} duration={p.info.duration} hasAudio={p.info.has_audio} portrait={p.info.height > p.info.width}
+                finish={p.finish} voice={p.voice} disabled={!allDone || !!busy || p.assembly?.status === "running"} fileUrl={file}
+                run={(k, fn, ok) => act(k, fn as () => Promise<Project>, ok)} />
               <div className="flex flex-wrap items-center gap-3">
-                <Button disabled={!allDone || !!busy || p.assembly?.status === "running"}
-                  onClick={() => act("asm", () => api.post<Project>(`/admin/cover/${p.id}/assemble`, { keep_audio: keepAudio }))}>
-                  {p.assembly?.status === "running" ? "Đang ghép…" : "Ghép bản cover"}
-                </Button>
+                {p.assembly?.status === "running" && <span className="text-muted-foreground">Đang ghép…</span>}
                 {!allDone && <span className="text-muted-foreground">Cần mọi đoạn có ít nhất một video tạo xong</span>}
                 {p.assembly?.status === "error" && <span className="text-destructive">{p.assembly.error}</span>}
               </div>
