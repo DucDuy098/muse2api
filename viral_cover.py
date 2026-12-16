@@ -444,12 +444,14 @@ TRACK_PENALTY = (('mất mặt', 15), ('thừa người', 20), ('không thấy n
 
 def score_take(check=None, track=None, judge=None):
     """0–100 score of a take with the reasons. Machine checks start from 100 and lose points per defect;
-    Muse's overall mark (0–10), when present, weighs half."""
+    Muse's overall mark (0–10), when present, weighs half. Without motion tracking the machine only saw
+    the technical check, which says nothing about likeness, so the score is then capped at Muse's mark."""
     parts = []
     for issue in (check or {}).get('issues', []):
         pen = next((p for k, p in CHECK_PENALTY if issue.startswith(k)), 10)
         parts.append((issue, -pen))
-    if track and track.get('status') == 'done':
+    motion = bool(track and track.get('status') == 'done')
+    if motion:
         s = track['summary']
         if s.get('motion_corr') is not None and s['motion_corr'] < 0.6:
             parts.append((f'nhịp chuyển động tương quan {s["motion_corr"]:.2f}', -round((0.6 - s['motion_corr']) * 40)))
@@ -461,8 +463,14 @@ def score_take(check=None, track=None, judge=None):
                 parts.append((issue, -pen))
     auto = max(0, 100 + sum(d for _, d in parts))
     overall = (judge or {}).get('scores', {}).get('tong')
-    score = round(0.5 * auto + 5 * overall) if overall is not None else auto
-    return {'score': score, 'auto': auto, 'judge': overall, 'parts': [{'label': l, 'delta': d} for l, d in parts]}
+    if overall is None:
+        score = auto
+    elif motion:
+        score = round(0.5 * auto + 5 * overall)
+    else:  # ponytail: a plain cap, not a re-weighting; swap for weights once tracking runs everywhere
+        score = round(min(auto, 10 * overall))
+    return {'score': score, 'auto': auto, 'judge': overall, 'motion': motion,
+            'parts': [{'label': l, 'delta': d} for l, d in parts]}
 
 
 def parse_sections(text, keys=('VIDEO', 'IMAGE', 'NOTES')):

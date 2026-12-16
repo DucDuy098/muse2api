@@ -7,7 +7,7 @@ import { Input } from "@/components/ui/input";
 export interface TakeScore {
   status: "running" | "done" | "error";
   error?: string;
-  score?: number; auto?: number; judge?: number | null;
+  score?: number; auto?: number; judge?: number | null; motion?: boolean;
   parts?: { label: string; delta: number }[];
   review?: { scores: Record<string, number>; issues: string[] } | null;
 }
@@ -37,7 +37,13 @@ export function ScoreView({ s }: { s: TakeScore }) {
           <ul className="space-y-0.5">{s.parts.map((p) => (
             <li key={p.label} className="tabular-nums"><span className="text-amber-600">{p.delta}</span> {p.label}</li>
           ))}</ul>
-        ) : <div className="text-muted-foreground">Máy không thấy lỗi.</div>}
+        ) : <div className="text-muted-foreground">{s.motion === false ? "Máy không thấy lỗi kỹ thuật." : "Máy không thấy lỗi."}</div>}
+        {s.motion === false && (
+          <div className="text-amber-600">
+            Chưa có phân tích chuyển động nên máy không so được độ giống gốc
+            {s.judge !== null && s.judge !== undefined ? "; điểm không vượt quá điểm Muse." : "."}
+          </div>
+        )}
         {s.review && (
           <>
             <div className="text-muted-foreground tabular-nums">

@@ -480,7 +480,10 @@ def test_score_take_and_judge_parsing():
     s = vc.score_take(check, track)
     assert [p['delta'] for p in s['parts']] == [-25, -20, -20, -30, -15] and s['score'] == s['auto'] == 0
     s = vc.score_take({'issues': ['độ phân giải thấp (360×640)']}, None, review)
-    assert (s['auto'], s['judge'], s['score']) == (90, 5, 70)  # Muse's mark weighs half
+    assert (s['auto'], s['judge'], s['score'], s['motion']) == (90, 5, 50, False)  # no tracking: capped at Muse's mark
+    good = {'status': 'done', 'issues': [], 'summary': {'motion_corr': 0.9, 'pose_mean': 0.1}}
+    s = vc.score_take({'issues': ['độ phân giải thấp (360×640)']}, good, review)
+    assert (s['auto'], s['score'], s['motion']) == (90, 70, True)  # with tracking Muse's mark weighs half
 
 
 @needs_ff
@@ -511,19 +514,19 @@ def test_autofix_loop_revises_until_target_then_respects_limits(tmp_path):
             time.sleep(0.25)
         raise AssertionError('autofix did not finish')
 
-    seg = run(target=75, rounds=3)
+    seg = run(target=70, rounds=3)
     af = seg['autofix']
-    # test clips: auto 70 (low-res -10, frozen colour bars -20); take 1 + Muse 3/10 -> 50, prompt revised;
-    # take 2 + Muse 9/10 -> 80 -> stop
-    assert af['status'] == 'done' and 'Đạt 80' in af['message'], af
-    assert [(x['round'], x['score']) for x in af['log']] == [(1, 50), (2, 80)]
+    # test clips: auto 70 (low-res -10, frozen colour bars -20), no tracking so capped at Muse's mark;
+    # take 1 + Muse 3/10 -> 30, prompt revised; take 2 + Muse 9/10 -> 70 -> stop
+    assert af['status'] == 'done' and 'Đạt 70' in af['message'], af
+    assert [(x['round'], x['score']) for x in af['log']] == [(1, 30), (2, 70)]
     assert len(calls['videos']) == 2 and calls['videos'][1].prompt == 'prompt B' and seg['prompt'] == 'prompt B'
-    assert seg['chosen'] == seg['attempts'][1]['task_id'] and af['best'] == 80
+    assert seg['chosen'] == seg['attempts'][1]['task_id'] and af['best'] == 70
     assert seg['attempts'][0]['score']['review']['issues'] == ['1.0s: tay trái biến mất']
 
     c.patch(f'/admin/cover/{pid}/limits', json={'max_attempts': 2, 'budget': 40})
-    af = run(target=100, rounds=3)['autofix']  # best take (80) is below 100, but no take left
-    assert af['log'][0] == {'round': 0, 'task_id': seg['attempts'][1]['task_id'], 'score': 80}
+    af = run(target=100, rounds=3)['autofix']  # best take (70) is below 100, but no take left
+    assert af['log'][0] == {'round': 0, 'task_id': seg['attempts'][1]['task_id'], 'score': 70}
     assert 'giới hạn 2' in af['message'] and len(calls['videos']) == 2
 
 
@@ -613,7 +616,7 @@ def test_variants_assist_mode_and_batch_run(tmp_path):
             time.sleep(0.25)
         raise AssertionError(p.get('auto'))
 
-    opts = {'track': False, 'target': 75, 'rounds': 2}
+    opts = {'track': False, 'target': 70, 'rounds': 2}  # untracked takes: auto 70, capped at Muse's 9/10
     assert c.post(f'/admin/cover/{a}/auto', json={**opts, 'mode': 'assist'}).status_code == 200
     p = wait(a, ('waiting', 'error'))
     assert p['auto']['status'] == 'waiting', p['auto']

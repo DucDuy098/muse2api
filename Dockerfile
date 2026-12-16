@@ -15,10 +15,11 @@ RUN npm run build
 FROM python:3.11-slim AS backend
 WORKDIR /app
 
-# libgl1/libglib2.0-0: opencv-contrib (pulled in by mediapipe for Cover tracking) links them
+# libgl1/libglib2.0-0: opencv-contrib (pulled in by mediapipe for Cover tracking) links them;
+# libegl1/libgles2/libegl-mesa0: the mediapipe Linux wheel loads libEGL.so.1 and libGLESv2.so.2 even on the CPU delegate
 RUN apt-get update && apt-get install -y --no-install-recommends \
     chromium fonts-liberation fonts-noto-cjk \
-    libgl1 libglib2.0-0 \
+    libgl1 libglib2.0-0 libegl1 libgles2 libegl-mesa0 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt ./
