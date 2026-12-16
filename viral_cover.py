@@ -197,6 +197,17 @@ def first_frame(ff, src, out_dir, i, t):
              'scale=720:-2,drawgrid=w=iw/10:h=ih/10:t=2:c=red@0.7', '-y', str(out_dir / f'grid_{i}.jpg')])
 
 
+def read_text(out_dir, i):
+    """Text OCR reads on segment i's first frame, [] when OCR is not installed or fails (it is a hint for Muse)."""
+    import source_tools
+    if not source_tools.have_ocr():
+        return None
+    try:
+        return source_tools.frame_text(Path(out_dir) / f'first_{i}.jpg')
+    except Exception:
+        return None
+
+
 def analyze(ff, src, out_dir):
     info = probe_info(ff, src)
     if info['duration'] > MAX_DURATION:
@@ -217,6 +228,7 @@ def analyze(ff, src, out_dir):
                    notes='', prompt='', image_prompt='', warnings='', attempts=[], clean=None, use_clean=False)
         segment_sheet(ff, src, out_dir / f'sheet_{i}.jpg', seg['start'], seg['end'] - seg['start'])
         first_frame(ff, src, out_dir, i, seg['frame_t'])
+        seg['text'] = read_text(out_dir, i)
         segments.append(seg)
     return {'info': info, 'cuts': cuts, 'motion': motion_level(scores), 'audio': audio,
             'frames': frames, 'segments': segments}
@@ -251,6 +263,18 @@ def ratio_text(info):
     named = {(9, 16): '9:16 dọc', (16, 9): '16:9 ngang', (1, 1): '1:1 vuông', (3, 4): '3:4 dọc', (4, 3): '4:3 ngang'}
     r = (w // g, h // g)
     return named.get(r) or (f'{w}:{h} ({"dọc" if h > w else "ngang"})')
+
+
+BANDS = {'top': 'trên', 'middle': 'giữa', 'bottom': 'dưới'}
+
+
+def _text_lines(items):
+    if items is None:
+        return 'chưa đọc (máy chưa cài OCR); tự nhìn Ảnh 2'
+    if not items:
+        return 'không thấy chữ'
+    return '; '.join(f'"{x["text"]}" ở {BANDS[x["band"]]} khung (x {x["box"][0] * 100:.0f}%, y {x["box"][1] * 100:.0f}%)'
+                     for x in items[:8]) + '. Chữ dính trên khung đầu sẽ bị Muse chép lại: viết prompt ảnh sạch bỏ chữ này'
 
 
 def _audio_lines(audio, start, end):
@@ -296,6 +320,7 @@ Số đo bằng máy (dùng đúng các số này, không tự ước lại):
 - Điểm cắt cảnh trong đoạn (tính từ đầu đoạn): {', '.join(f'giây {c:.2f}' for c in cuts) if cuts else 'không có, một cú máy liền'}.
 - Mức chuyển động đo được: {seg['motion']} ({'cao' if seg['motion'] > STRONG_MOTION else 'thấp'}).
 - Âm thanh: {_audio_lines(project.get('audio'), seg['start'], seg['end'])}
+- Chữ máy đọc được trên khung đầu (OCR): {_text_lines(seg.get('text'))}
 
 Yêu cầu của người dùng: {notes}
 {cast_block(cast)}{cont}
@@ -459,7 +484,7 @@ def score_take(check=None, track=None, judge=None):
             # ponytail: 30 per shoulder width; at 60 nearly every real take hit the -30 cap and pose stopped ranking
             parts.append((f'tư thế lệch {s["pose_mean"]:.2f} vai', -min(30, round((s['pose_mean'] - 0.35) * 30))))
         # hands over the lens hide the body: hand counts and body placement then read as noise
-        skip = ('số bàn tay', 'người lệch vị trí') if s.get('hands_closeup') else ()
+        skip = ('số bàn tay', 'người lệch vị trí', 'không thấy người') if s.get('hands_closeup') else ()
         for issue in track.get('issues', []):
             pen = next((p for k, p in TRACK_PENALTY if issue.startswith(k) and k not in skip), 0)
             if pen:
@@ -623,11 +648,12 @@ def overlay_ass(texts, w, h):
     return '\n'.join(lines) + '\n'
 
 
-def assemble(ff, media_dir, src, info, clips, keep_audio, size='720', texts=None, voice=None):
+def assemble(ff, media_dir, src, info, clips, keep_audio, size='720', texts=None, voice=None, audio_file=None):
     """clips: [(media filename, segment length)]. Trims each generated clip to its source segment length
     so the cover keeps the original timing (and beat sync when the source audio is kept).
     texts: overlay items (see overlay_ass); voice: {'path', 'offset' s, 'volume', 'duck'} mixed over the soundtrack,
-    which is turned down while the voice speaks when duck is set."""
+    which is turned down while the voice speaks when duck is set. audio_file: a separated stem used instead of the
+    source soundtrack when keep_audio is set."""
     import tempfile
     from film_merge import probe
     w, h = output_size(info, size)
@@ -654,7 +680,7 @@ def assemble(ff, media_dir, src, info, clips, keep_audio, size='720', texts=None
     n = len(clips)
     if source_audio:
         filters.append(''.join(f'[v{i}]' for i in range(n)) + f'concat=n={n}:v=1:a=0[vc]')
-        args += ['-i', str(Path(src).resolve())]
+        args += ['-i', str(Path(audio_file or src).resolve())]
         filters.append(f'[{idx}:a:0]aresample=48000,aformat=channel_layouts=stereo[ac]')
         idx += 1
     else:
@@ -885,6 +911,7 @@ def install(g):
 
     class AssembleRequest(BaseModel):
         keep_audio: bool = False
+        audio: str = Field(default='source', pattern='^(source|music|vocals)$')  # with keep_audio: whole track or a stem
         size: str = Field(default='720', pattern='^(720|1080)$')
         texts: list[TextItem] = Field(default=[], max_length=30)
         voice: VoiceOptions | None = None  # None = no voice-over even if one was uploaded
@@ -1500,7 +1527,7 @@ def install(g):
                 first_frame(ff, pdir(pid) / p['source'], pdir(pid), i, req.t)
             except RuntimeError as exc:
                 raise HTTPException(400, str(exc))
-            seg.update(frame_t=round(req.t, 3), use_clean=False)
+            seg.update(frame_t=round(req.t, 3), use_clean=False, text=read_text(pdir(pid), i))
             save(p)
         return view(p)
 
@@ -1740,6 +1767,38 @@ def install(g):
             save(p)
         return view(p)
 
+    stems_lock = threading.Lock()  # ponytail: separation is CPU-heavy, one at a time across projects
+
+    @app.post('/admin/cover/{pid}/stems')
+    def split_stems(pid: str, _=Depends(member)):
+        """Split the source soundtrack into music and vocals in the background (CPU, no Muse call)."""
+        import source_tools
+        if not source_tools.have_stems():
+            raise HTTPException(503, 'Chưa cài onnxruntime. Chạy lại cài đặt (hoặc pip install -r requirements.txt)')
+        ff = need_ff()
+        with lock:
+            p = load(pid)
+            if not p['info'].get('has_audio'):
+                raise HTTPException(400, 'Video gốc không có âm thanh')
+            if (p.get('stems') or {}).get('status') == 'running':
+                raise HTTPException(409, 'Đang tách, chờ xong')
+            p['stems'] = {'status': 'running'}
+            save(p)
+
+        def work():
+            try:
+                with stems_lock:
+                    res = {'status': 'done', **source_tools.split_audio(ff, pdir(pid) / p['source'], pdir(pid),
+                                                                         Path(CFG.data_dir) / 'models')}
+            except Exception as exc:
+                res = {'status': 'error', 'error': str(exc) or type(exc).__name__}
+            with lock:
+                q = load(pid)
+                q['stems'] = {**res, 'at': int(time.time())}
+                save(q)
+        threading.Thread(target=work, daemon=True).start()
+        return view(load(pid))
+
     @app.post('/admin/cover/{pid}/assemble')
     def assemble_cover(pid: str, req: AssembleRequest, _=Depends(member)):
         ff = need_ff()
@@ -1753,6 +1812,11 @@ def install(g):
                 if not chosen:
                     raise HTTPException(400, f'Đoạn {i + 1} chưa có video tạo xong')
                 clips.append((chosen['filename'], round(seg['end'] - seg['start'], 3)))
+            stem = None
+            if req.keep_audio and req.audio != 'source':
+                if (p.get('stems') or {}).get('status') != 'done':
+                    raise HTTPException(400, 'Chưa tách nhạc/giọng của video gốc')
+                stem = pdir(pid) / p['stems'][req.audio]
             voice = None
             if req.voice:
                 if not p.get('voice'):
@@ -1766,7 +1830,7 @@ def install(g):
         def work():
             try:
                 name = assemble(ff, CFG.media_dir, pdir(pid) / p['source'], p['info'], clips, req.keep_audio,
-                                req.size, finish['texts'], voice)
+                                req.size, finish['texts'], voice, stem)
                 result = {'status': 'done', 'filename': name, 'url': g['media_url'](name)}
             except Exception as exc:
                 result = {'status': 'error', 'error': str(exc) or type(exc).__name__}
@@ -1788,6 +1852,9 @@ def install(g):
                 dirty = True
             if (p.get('assembly') or {}).get('status') == 'running':
                 p['assembly'] = {'status': 'error', 'error': 'Dịch vụ khởi động lại khi đang ghép; bấm ghép lại'}
+                dirty = True
+            if (p.get('stems') or {}).get('status') == 'running':
+                p['stems'] = {'status': 'error', 'error': 'Dịch vụ khởi động lại khi đang tách; bấm tách lại'}
                 dirty = True
             for seg in p['segments']:
                 if (seg.get('autofix') or {}).get('status') == 'running':

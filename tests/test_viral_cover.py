@@ -3,8 +3,10 @@ import math
 import subprocess
 import time
 from array import array
+from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -166,6 +168,73 @@ def test_api_flow_upload_write_generate_assemble(tmp_path):
     info = vc.probe_info(FF, tmp_path / 'media' / a['filename'])
     assert (info['width'], info['height']) == (720, 1280) and abs(info['duration'] - 12) < 0.3 and info['has_audio']
     assert c.get('/admin/cover').json()[0]['id'] == pid
+
+
+@needs_ff
+def test_stems_feed_assembly_and_ocr_text_reaches_prompt(tmp_path, monkeypatch):
+    import time
+    import source_tools
+    c, calls = make_client(tmp_path)
+    src = tmp_path / 'in.mp4'
+    make_source(src)
+    pid = c.post('/admin/cover', files={'file': ('in.mp4', src.read_bytes(), 'video/mp4')}).json()['id']
+    for i in range(2):
+        c.patch(f'/admin/cover/{pid}/segments/{i}', json={'prompt': f'prompt {i}'})
+    c.post(f'/admin/cover/{pid}/generate', json={})
+    assert c.post(f'/admin/cover/{pid}/assemble', json={'keep_audio': True, 'audio': 'music'}).status_code == 400  # not split yet
+
+    def fake_split(ff, path, out_dir, model_dir):  # the real model is a 67 MB download; its maths is covered below
+        for name, hz in (('music', 440), ('vocals', 220)):
+            subprocess.run([ff, '-v', 'error', '-y', '-f', 'lavfi', '-i', f'sine=f={hz}:d=12', str(Path(out_dir) / f'stem_{name}.wav')], check=True)
+        return {'music': 'stem_music.wav', 'vocals': 'stem_vocals.wav', 'level_db': {'mix': -20, 'music': -20, 'vocals': -50}}
+    monkeypatch.setattr(source_tools, 'have_stems', lambda: True)
+    monkeypatch.setattr(source_tools, 'split_audio', fake_split)
+    c.post(f'/admin/cover/{pid}/stems')
+    for _ in range(100):
+        st = c.get(f'/admin/cover/{pid}').json()['stems']
+        if st['status'] != 'running':
+            break
+        time.sleep(0.1)
+    assert st['status'] == 'done' and c.get(f'/admin/cover/{pid}/files/stem_music.wav').status_code == 200
+    c.post(f'/admin/cover/{pid}/assemble', json={'keep_audio': True, 'audio': 'music'})
+    for _ in range(200):
+        a = c.get(f'/admin/cover/{pid}').json()['assembly']
+        if a['status'] != 'running':
+            break
+        time.sleep(0.1)
+    assert a['status'] == 'done', a
+    out = tmp_path / 'media' / a['filename']
+    pcm = subprocess.run([FF, '-v', 'error', '-i', str(out), '-t', '2', '-ac', '1', '-ar', '8000', '-f', 's16le', '-'],
+                         capture_output=True).stdout
+    x = np.frombuffer(pcm, np.int16).astype(float)
+    peak = np.argmax(np.abs(np.fft.rfft(x))) * 8000 / len(x)
+    assert abs(peak - 440) < 5  # the music stem, not the source clicks at 880 Hz
+
+    p = c.get(f'/admin/cover/{pid}').json()
+    p['segments'][0]['text'] = [{'text': 'Follow @shop', 'band': 'top', 'box': [0.1, 0.05, 0.5, 0.03], 'conf': 0.99}]
+    assert '"Follow @shop" ở trên khung' in vc.cover_prompt(p, 0, 'vi')
+    p['segments'][0]['text'] = []
+    assert 'không thấy chữ' in vc.cover_prompt(p, 0, 'vi')
+
+
+def test_separation_stft_round_trip():
+    import source_tools as st
+    rng = np.random.default_rng(0)
+    x = rng.standard_normal((2, st.CHUNK)).astype(np.float32) * 0.1
+    # a pass-through "model" keeps every bin: only the bins above DIM_F (top ~0.1% of the band) are lost
+    y = st._istft(st._stft(x))
+    assert y.shape == x.shape and np.abs(y - x)[:, st.N_FFT:-st.N_FFT].max() < 0.05
+
+
+@pytest.mark.skipif(not __import__('source_tools').have_ocr(), reason='rapidocr not installed')
+def test_frame_text_reads_overlay(tmp_path):
+    import cv2
+    import source_tools
+    img = np.full((1280, 720, 3), 90, np.uint8)
+    cv2.putText(img, 'SALE 50 OFF', (60, 1100), cv2.FONT_HERSHEY_SIMPLEX, 2.5, (255, 255, 255), 6)
+    cv2.imwrite(str(tmp_path / 'f.jpg'), img)
+    got = source_tools.frame_text(tmp_path / 'f.jpg')
+    assert got and 'SALE' in got[0]['text'] and got[0]['band'] == 'bottom'
 
 
 @needs_ff
@@ -415,6 +484,8 @@ def test_motion_compare_flags_timing_pose_faces_hands_camera():
     assert r['summary']['motion_corr'] > 0.9 and r['summary']['motion_lag'] == 0.38 and r['ok']
     no_shoulder = [[x, y, 0.1 if j in (1, 2) else v] for j, (x, y, v) in enumerate(base)]
     assert mt.pose_gap(base, no_shoulder) is None  # hands over the lens: no shoulder width, no reading
+    ghost_hips = [[x, 0.1 if j >= 7 else y, v] for j, (x, y, v) in enumerate(base)]  # "visible" hips above the shoulders
+    assert mt.pose_gap(base, ghost_hips)[0] == 0  # dropped from both sides, the upper body still matches
     assert mt.compare(series(early, hands=[2] * 33), series(early, hands=[2] * 33))['summary']['hands_closeup']
 
     n = 33

@@ -12,6 +12,7 @@ sudo mkdir -p /opt/muse2api && sudo chown $USER /opt/muse2api
 git clone <repo> /opt/muse2api && cd /opt/muse2api
 python3.11 -m venv .venv
 ./.venv/bin/pip install -r requirements.txt   # KHÔNG cài requirements-gui.txt trên VPS
+./.venv/bin/pip install --no-deps rapidocr-onnxruntime==1.4.4   # OCR khung đầu Cover; --no-deps giữ opencv-contrib của mediapipe
 cp .env.example .env   # rồi điền MUSE2API_DB_URL, MUSE2API_PUBLIC_BASE, proxy nếu cần
 ```
 

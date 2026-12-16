@@ -12,7 +12,7 @@ import { Input } from "@/components/ui/input";
 import { ComparePlayer } from "@/components/compare-player";
 import { MotionReport, type MotionTrack } from "@/components/motion-report";
 import { AutofixPanel, ScoreView, type Autofix, type TakeScore } from "@/components/autofix-panel";
-import { FinishPanel, type Finish, type VoiceFile } from "@/components/finish-panel";
+import { FinishPanel, type Finish, type Stems, type VoiceFile } from "@/components/finish-panel";
 import { AutoPanel, VariantsPanel, type AutoState, type VariantRow } from "@/components/auto-panel";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -26,6 +26,7 @@ interface Segment {
   frame_t: number; notes: string; prompt: string; image_prompt: string; warnings: string; vague: string[];
   attempts: Attempt[]; clean: (Task & { cast?: string[] }) | null; use_clean: boolean; chosen?: string | null;
   chain?: boolean; waiting_chain?: boolean; chain_error?: string | null; autofix?: Autofix | null;
+  text?: { text: string; band: "top" | "middle" | "bottom" }[] | null;
 }
 interface Project {
   id: string; name: string; source: string; motion: number; cuts: number[];
@@ -34,7 +35,7 @@ interface Project {
   frames: { name: string; t: number }[];
   segments: Segment[];
   assembly: { status: string; filename?: string; url?: string; error?: string; keep_audio?: boolean; size?: string } | null;
-  finish?: Finish | null; voice?: VoiceFile | null;
+  finish?: Finish | null; voice?: VoiceFile | null; stems?: Stems | null;
   cast: { characters: string[]; product: string | null };
   cast_lines: { kind: "character" | "product"; id: string; name: string; images: number[]; dropped: number }[];
   limits: { max_attempts: number; budget: number }; used: number;
@@ -81,7 +82,7 @@ export default function CoverPage() {
   }, [loadRows, open]);
 
   // Poll while Muse tasks or the assembly are still running.
-  const running = !!p && (p.assembly?.status === "running" || p.auto?.status === "running" ||
+  const running = !!p && (p.assembly?.status === "running" || p.auto?.status === "running" || p.stems?.status === "running" ||
     p.variant_rows.some((v) => v.auto?.status === "running") ||
     p.segments.some((s) => s.waiting_chain || s.attempts.some((a) => live(a.status) || a.track?.status === "running" || a.score?.status === "running")
       || s.autofix?.status === "running" || live(s.clean?.status)));
@@ -382,6 +383,11 @@ export default function CoverPage() {
                     </Button>
                   </div>
 
+                  {!!s.text?.length && (
+                    <div className="text-sm text-amber-600">
+                      Máy đọc thấy chữ trên khung đầu: {s.text.map((x) => `"${x.text}" (${{ top: "trên", middle: "giữa", bottom: "dưới" }[x.band]})`).join(", ")}. Muse sẽ chép chữ này nếu dùng khung gốc: nên tạo khung đầu sạch.
+                    </div>
+                  )}
                   {s.warnings && <div className="text-sm rounded bg-muted p-2 whitespace-pre-wrap">{s.warnings}</div>}
                   <Textarea rows={10} value={s.prompt} placeholder="Prompt video (Muse viết hoặc tự dán)"
                     onChange={(e) => setLocal(i, { prompt: e.target.value })} onBlur={(e) => patch(i, { prompt: e.target.value })} />
@@ -509,7 +515,7 @@ export default function CoverPage() {
             <CardContent className="space-y-3 text-sm">
               <p className="text-muted-foreground">Mỗi đoạn được cắt về đúng độ dài đoạn gốc rồi nối lại (24fps), thêm chữ và giọng lồng nếu có. Bản ghép nằm trong Thư viện.</p>
               <FinishPanel key={p.id} pid={p.id} duration={p.info.duration} hasAudio={p.info.has_audio} portrait={p.info.height > p.info.width}
-                finish={p.finish} voice={p.voice} disabled={!allDone || !!busy || p.assembly?.status === "running"} fileUrl={file}
+                finish={p.finish} voice={p.voice} stems={p.stems} disabled={!allDone || !!busy || p.assembly?.status === "running"} fileUrl={file}
                 run={(k, fn, ok) => act(k, fn as () => Promise<Project>, ok)} />
               <div className="flex flex-wrap items-center gap-3">
                 {p.assembly?.status === "running" && <span className="text-muted-foreground">Đang ghép…</span>}

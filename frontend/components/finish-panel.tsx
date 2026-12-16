@@ -7,22 +7,26 @@ import { Input } from "@/components/ui/input";
 
 export interface TextItem { text: string; start: number; end: number; position: "top" | "center" | "bottom"; style: "caption" | "title" | "cta" }
 export interface Finish {
-  keep_audio: boolean; size: "720" | "1080"; texts: TextItem[];
+  keep_audio: boolean; audio?: AudioPick; size: "720" | "1080"; texts: TextItem[];
   voice: { offset: number; volume: number; duck: boolean } | null;
 }
 export interface VoiceFile { file: string; name: string; duration: number }
+export interface Stems { status: string; music?: string; vocals?: string; error?: string; level_db?: { mix: number; music: number; vocals: number } }
+type AudioPick = "source" | "music" | "vocals";
 
 const STYLE_LABELS = { caption: "Phụ đề", title: "Tiêu đề", cta: "CTA" } as const;
 const POS_LABELS = { top: "Trên", center: "Giữa", bottom: "Dưới" } as const;
 const sel = "h-8 rounded-md border border-input bg-transparent px-2 text-sm";
 
 /** Final touches applied when assembling: output size, text/CTA overlays, voice-over mixed over the soundtrack. */
-export function FinishPanel({ pid, duration, hasAudio, portrait, finish, voice, disabled, run, fileUrl }: {
+export function FinishPanel({ pid, duration, hasAudio, portrait, finish, voice, stems, disabled, run, fileUrl }: {
   pid: string; duration: number; hasAudio: boolean; portrait: boolean;
-  finish?: Partial<Finish> | null; voice?: VoiceFile | null; disabled: boolean; fileUrl: (name: string) => string;
+  finish?: Partial<Finish> | null; voice?: VoiceFile | null; stems?: Stems | null; disabled: boolean; fileUrl: (name: string) => string;
   run: (key: string, fn: () => Promise<unknown>, ok?: string) => void;
 }) {
   const [keepAudio, setKeepAudio] = useState(finish?.keep_audio ?? false);
+  const [audio, setAudio] = useState<AudioPick>(finish?.audio ?? "source");
+  const stemsReady = stems?.status === "done";
   const [size, setSize] = useState<Finish["size"]>(finish?.size ?? "720");
   const [texts, setTexts] = useState<TextItem[]>(finish?.texts ?? []);
   const [useVoice, setUseVoice] = useState(finish ? !!finish.voice : true);
@@ -62,6 +66,29 @@ export function FinishPanel({ pid, duration, hasAudio, portrait, finish, voice, 
           <input type="checkbox" checked={keepAudio} onChange={(e) => setKeepAudio(e.target.checked)} />
           Dùng lại âm thanh của video gốc (khớp nhịp) — chỉ khi bạn có quyền dùng âm thanh này
         </label>
+      )}
+      {hasAudio && keepAudio && (
+        <div className="space-y-2 pl-6">
+          <div className="flex flex-wrap items-center gap-2">
+            <select className={sel} value={audio} aria-label="Phần âm thanh" onChange={(e) => setAudio(e.target.value as AudioPick)}>
+              <option value="source">Toàn bộ âm thanh gốc</option>
+              <option value="music" disabled={!stemsReady}>Chỉ nhạc (bỏ giọng gốc)</option>
+              <option value="vocals" disabled={!stemsReady}>Chỉ giọng gốc</option>
+            </select>
+            <Button size="sm" variant="outline" disabled={stems?.status === "running"}
+              onClick={() => run("stems", () => api.post(`/admin/cover/${pid}/stems`, {}), "Đang tách nhạc và giọng")}>
+              {stems?.status === "running" ? "Đang tách… (vài chục giây)" : stemsReady ? "Tách lại" : "Tách nhạc và giọng"}
+            </Button>
+            {stems?.status === "error" && <span className="text-xs text-destructive">{stems.error}</span>}
+          </div>
+          {stemsReady && stems.music && stems.vocals && (
+            <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+              <span>Nhạc</span><audio src={fileUrl(stems.music)} controls className="h-8" />
+              <span>Giọng</span><audio src={fileUrl(stems.vocals)} controls className="h-8" />
+              {stems.level_db && stems.level_db.vocals < stems.level_db.mix - 25 && <span>Gần như không có giọng trong video gốc.</span>}
+            </div>
+          )}
+        </div>
       )}
 
       <div className="space-y-2">
@@ -127,9 +154,9 @@ export function FinishPanel({ pid, duration, hasAudio, portrait, finish, voice, 
         )}
       </div>
 
-      <Button disabled={disabled || texts.some((x) => x.text.trim() && x.end <= x.start)}
+      <Button disabled={disabled || (keepAudio && audio !== "source" && !stemsReady) || texts.some((x) => x.text.trim() && x.end <= x.start)}
         onClick={() => run("asm", () => api.post(`/admin/cover/${pid}/assemble`, {
-          keep_audio: keepAudio, size, texts: texts.filter((x) => x.text.trim()), voice: voice && useVoice ? vo : null,
+          keep_audio: keepAudio, audio: keepAudio ? audio : "source", size, texts: texts.filter((x) => x.text.trim()), voice: voice && useVoice ? vo : null,
         }))}>
         Ghép bản cover
       </Button>

@@ -24,6 +24,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
+# --no-deps: rapidocr-onnxruntime pins opencv-python, which would overwrite mediapipe's opencv-contrib (same cv2)
+RUN pip install --no-cache-dir --no-deps rapidocr-onnxruntime==1.4.4
 
 COPY . .
 # frontend/ source isn't needed in the final image — only its built output
