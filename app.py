@@ -911,11 +911,15 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
     cur_acc = acc
     last_exc = None
     try:
-        # A usage limit hops through every other account (even an explicitly chosen one: on_account
-        # shows the switch); any other error retries once, and never off an explicit account.
+        # An explicitly chosen account is never replaced. Auto mode: a usage limit hops through every
+        # other account, any other error retries once on another account.
         for attempt in range(2 + len(store.list_accounts())):
             limit_hop = isinstance(last_exc, MuseLimitError)
-            if attempt and not limit_hop and (account_id or attempt >= 2): break
+            if attempt and account_id:
+                if limit_hop:
+                    last_exc = MuseLimitError(f"{last_exc} — chọn tài khoản khác hoặc Tự chọn tài khoản", hold=last_exc.hold)
+                break
+            if attempt and not limit_hop and attempt >= 2: break
             if deadline is not None and time.monotonic() >= deadline:
                 raise MuseGenerationError("Đã hết thời gian chờ tổng, dừng thử lại")
             if attempt > 0:

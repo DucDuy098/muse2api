@@ -10,7 +10,7 @@ def test_limit_text_detected():
     assert limit_error("Đây là video con chó phơi nắng của bạn.") is None
 
 
-def test_limit_hops_to_next_account(monkeypatch):
+def test_limit_hops_only_in_auto_mode(monkeypatch):
     accs = [{"id": i, "label": i, "enabled": True, "cookies": {"c": 1}} for i in ("a", "b", "c")]
     monkeypatch.setattr(m.store, "accounts", accs)
     m.LIMITED.clear()
@@ -38,8 +38,13 @@ def test_limit_hops_to_next_account(monkeypatch):
         monkeypatch.setattr(m.engine, name, gen if name == "generate" else (lambda *a, **k: None))
     monkeypatch.setattr("account_media.index_result", lambda *a: None)
 
+    import pytest
+    with pytest.raises(MuseLimitError):  # explicit account: never replaced
+        m._run_generation_locked("p", "video", 60, account_id="a")
+    assert tried == ["a"]
+
     switched = []
-    res, used = m._run_generation_locked("p", "video", 60, account_id="a", on_account=switched.append)
-    assert used == "c" and tried == ["a", "b", "c"] and switched == ["a", "b", "c"]
+    res, used = m._run_generation_locked("p", "video", 60, on_account=switched.append)  # auto mode hops
+    assert used == "c" and tried == ["a", "b", "c"] and switched == ["b", "c"]
     assert m._limited_ids("video") == {"a", "b"} and m._limited_ids("image") == set()
     m.LIMITED.clear()
