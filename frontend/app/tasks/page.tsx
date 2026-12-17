@@ -180,7 +180,14 @@ export default function TasksPage() {
                       {t.status === "processing" && t.progress != null ? ` ${t.progress}%` : ""}
                     </Badge>
                   </TableCell>
-                  <TableCell className="text-sm">{t.account_label ?? t.account ?? "—"}</TableCell>
+                  <TableCell className="text-sm">
+                    {t.account_label ?? t.account ?? "—"}
+                    {t.requested_account && t.requested_account !== t.account && (
+                      <div className="text-xs text-muted-foreground" title="Tài khoản đã chọn hết lượt hoặc bị chặn nên hệ thống tự đổi">
+                        chọn {t.requested_account_label ?? t.requested_account}
+                      </div>
+                    )}
+                  </TableCell>
                   <TableCell className="text-sm">{fmtTime(t.created_at)}</TableCell>
                   <TableCell className="text-right space-x-1">
                     <Dialog>
@@ -212,7 +219,10 @@ export default function TasksPage() {
                             <p className="whitespace-pre-wrap">{t.prompt}</p>
                           </div>
                           <div className="grid grid-cols-2 gap-2 text-xs text-muted-foreground">
-                            <div>Tài khoản: {t.account_label ?? t.account ?? "—"}</div>
+                            <div>
+                              Tài khoản: {t.account_label ?? t.account ?? "—"}
+                              {t.requested_account && t.requested_account !== t.account && ` (chọn ${t.requested_account_label ?? t.requested_account})`}
+                            </div>
                             <div>Tạo lúc: {fmtTime(t.created_at)}</div>
                           </div>
                           {t.status === "failed" && t.error && (

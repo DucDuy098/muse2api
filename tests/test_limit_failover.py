@@ -1,10 +1,13 @@
 import app as m
-from engine import LIMIT_RE, MuseLimitError
+from engine import MuseLimitError, limit_error
 
 
 def test_limit_text_detected():
-    assert LIMIT_RE.search("Muse: You've reached your daily video generation limit. Upgrade now to create more videos.")
-    assert not LIMIT_RE.search("Đây là video con chó phơi nắng của bạn.")
+    assert limit_error("Muse: You've reached your daily video generation limit. Upgrade now.").hold == 6 * 3600
+    assert limit_error("You’ve reached your weekly video generation limit").hold == 86400
+    region = limit_error("Video không tạo được trên tài khoản này ở khu vực của bạn, nên mình không làm được video")
+    assert region.hold == 7 * 86400 and "khu vực" in str(region)
+    assert limit_error("Đây là video con chó phơi nắng của bạn.") is None
 
 
 def test_limit_hops_to_next_account(monkeypatch):

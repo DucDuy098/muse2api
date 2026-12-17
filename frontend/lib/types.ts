@@ -47,6 +47,8 @@ export interface Task {
   updated_at: number;
   account?: string;
   account_label?: string;
+  requested_account?: string | null; // account the user chose; differs from account when it was switched
+  requested_account_label?: string | null;
   error?: string | null;
   result?: { filename?: string; url?: string; bytes?: number; kind?: string } | null;
   url?: string;

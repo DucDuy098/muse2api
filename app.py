@@ -889,10 +889,9 @@ def _run_generation(prompt: str, kind: str, timeout: int,
         GEN_LOCK.release()
 
 
-# (account_id, kind) -> monotonic time the Muse usage limit is assumed to last until.
-# ponytail: in-memory, fixed 6h; a restart forgets it and the next try re-detects the limit fast.
+# (account_id, kind) -> monotonic time the account can't make that kind until (MuseLimitError.hold:
+# region 7d, weekly 24h, daily 6h). ponytail: in-memory; a restart forgets it, the next try re-detects it.
 LIMITED: dict[tuple[str, str], float] = {}
-LIMIT_HOLD = 6 * 3600
 
 
 def _limited_ids(kind: str) -> set[str]:
@@ -972,7 +971,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 engine.close_current_page()
             except MuseLimitError as exc:
                 last_exc = exc
-                LIMITED[(cur_acc["id"], kind)] = time.monotonic() + LIMIT_HOLD
+                LIMITED[(cur_acc["id"], kind)] = time.monotonic() + exc.hold
                 store.mark(cur_acc["id"], True, f"Hết hạn mức {kind}: {str(exc)[:60]}")
                 log.warning("Account %s hit %s limit, switching", cur_acc["id"], kind)
                 try:
@@ -1961,7 +1960,9 @@ def admin_tasks(limit: int = 1000, offset: int = 0, account_id: str|None=None, _
     total=len(tasks);offset=max(0,offset);tasks=tasks[offset:offset+max(1,min(limit,1000))]
     # api_prompt (the full prompt sent to Muse) is about half the size of a task and no list view shows it;
     # the page polls this every 10s, so it stays out of the listing.
-    return {'tasks':[dict({k:v for k,v in t.items() if k!='api_prompt'},account_label=(store.get_account(t.get('account')) or {}).get('label',t.get('account') or 'Chưa phân loại')) for t in tasks],'total':total}
+    label=lambda aid:(store.get_account(aid) or {}).get('label',aid) if aid else None
+    return {'tasks':[dict({k:v for k,v in t.items() if k!='api_prompt'},account_label=label(t.get('account')) or 'Chưa phân loại',
+                          requested_account_label=label(t.get('requested_account'))) for t in tasks],'total':total}
 
 
 @app.get("/admin/tasks/{tid}/stream")
