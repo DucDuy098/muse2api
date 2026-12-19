@@ -39,8 +39,9 @@ interface Project {
   cast: { characters: string[]; product: string | null };
   cast_lines: { kind: "character" | "product"; id: string; name: string; images: number[]; dropped: number }[];
   limits: { max_attempts: number; budget: number }; used: number;
-  auto?: AutoState | null; parent?: string; variant_rows: VariantRow[]; lang?: "vi" | "en";
+  auto?: AutoState | null; parent?: string; variant_rows: VariantRow[]; lang?: "vi" | "en"; brain?: "muse" | "chatgpt";
 }
+interface GptStatus { running: boolean; logged_in: boolean; challenge: boolean }
 interface ProjectRow { id: string; name: string; created: number; duration: number; segments: number }
 
 const LAST_KEY = "cover-last-project";
@@ -53,6 +54,7 @@ export default function CoverPage() {
   const [uploading, setUploading] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [lang, setLang] = useState<"vi" | "en">("vi");
+  const [gpt, setGpt] = useState<GptStatus | null>(null);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [accountId, setAccountId] = useState("auto");
   const [issues, setIssues] = useState<Record<number, string>>({});
@@ -149,6 +151,14 @@ export default function CoverPage() {
     act("cast", () => api.patch<Project>(`/admin/cover/${p!.id}/cast`, cast));
   const setLimits = (lim: Project["limits"]) =>
     act("limits", () => api.patch<Project>(`/admin/cover/${p!.id}/limits`, lim), "Đã lưu giới hạn");
+  const brain = p?.brain ?? "muse";
+  const checkGpt = () => api.get<GptStatus>("/admin/cover-chatgpt/status").then(setGpt).catch(() => setGpt(null));
+  useEffect(() => { if (brain === "chatgpt") checkGpt(); }, [brain]); // eslint-disable-line react-hooks/exhaustive-deps
+  const setBrain = (b: string) => act("brain", () => api.patch<Project>(`/admin/cover/${p!.id}/brain`, { brain: b }));
+  const openGpt = () => act("gptopen", async () => {
+    setGpt(await api.post<GptStatus>("/admin/cover-chatgpt/open", {}));
+    return p!;
+  }, "Đã mở Chrome ChatGPT. Đăng nhập, chọn model rồi bấm Kiểm tra");
   const imgRange = (n: number[]) => (n.length > 1 ? `Ảnh ${n[0]}–${n[n.length - 1]}` : n.length ? `Ảnh ${n[0]}` : "không có ảnh");
 
   return (
@@ -208,6 +218,26 @@ export default function CoverPage() {
                       <SelectContent><SelectItem value="vi">Tiếng Việt</SelectItem><SelectItem value="en">English (TikTok US)</SelectItem></SelectContent>
                     </Select>
                   </div>
+                  <div className="space-y-1">
+                    <Label>Não AI (đọc frame, viết prompt, chấm)</Label>
+                    <Select value={brain} onValueChange={(v) => v && setBrain(v)}>
+                      <SelectTrigger className="w-36"><SelectValue>{brain === "chatgpt" ? "ChatGPT web" : "Muse"}</SelectValue></SelectTrigger>
+                      <SelectContent><SelectItem value="muse">Muse</SelectItem><SelectItem value="chatgpt">ChatGPT web</SelectItem></SelectContent>
+                    </Select>
+                  </div>
+                  {brain === "chatgpt" && (
+                    <div className="space-y-1">
+                      <Label>ChatGPT</Label>
+                      <div className="flex items-center gap-2">
+                        <Badge variant={gpt?.logged_in && !gpt.challenge ? "default" : "destructive"}>
+                          {!gpt?.running ? "Chưa mở" : gpt.challenge ? "Cần xác minh" : gpt.logged_in ? "Đã đăng nhập" : "Chưa đăng nhập"}
+                        </Badge>
+                        <Button size="sm" variant="outline" onClick={openGpt} disabled={!!busy}>Mở ChatGPT để đăng nhập</Button>
+                        <Button size="sm" variant="ghost" onClick={checkGpt}>Kiểm tra</Button>
+                      </div>
+                      <p className="text-xs text-muted-foreground max-w-xs">OpenAI không cho tự động hóa ChatGPT web, tài khoản có thể bị khóa: nên dùng tài khoản phụ. ChatGPT lỗi thì tự dùng Muse.</p>
+                    </div>
+                  )}
                   <div className="space-y-1">
                     <Label>Tài khoản tạo video</Label>
                     <Select value={accountId} onValueChange={(v) => v && setAccountId(v)}>

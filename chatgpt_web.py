@@ -8,6 +8,7 @@ tells the user to solve it in that window.
 from __future__ import annotations
 
 import base64
+import json
 import os
 import subprocess
 import tempfile
@@ -22,19 +23,30 @@ from config import CFG
 
 _lock = threading.Lock()  # ponytail: one ChatGPT tab, one request at a time
 
+# Selectors avoid UI text (the page is localized). Old data-testids kept as fallbacks.
+BOX = 'form .ProseMirror[contenteditable=true], #prompt-textarea'
+# the composer's own multi-image input; the first image/* input is a different (single) picker
+FILE_JS = ("document.querySelector('form input[type=file][accept=\"image/*\"][multiple]')"
+           " || document.querySelector('form input[type=file][accept*=\"image\"][multiple]')")
+SEND = 'form button[data-composer-primary-action][type=submit], [data-testid="send-button"]'
 STATE_JS = r"""(() => {
-  const send = document.querySelector('[data-testid="send-button"]');
+  const primary = document.querySelector('form button[data-composer-primary-action]');
+  const send = document.querySelector('%s');
   const head = (document.title + ' ' + ((document.body && document.body.innerText) || '').slice(0, 400));
+  let msgs = [...document.querySelectorAll('[data-markdown-text-style="assistant-message"]')];
+  if (!msgs.length) msgs = [...document.querySelectorAll('[data-message-author-role="assistant"]')];
   return {
-    box: !!document.querySelector('#prompt-textarea'),
+    box: !!document.querySelector('%s'),
     login: !!document.querySelector('[data-testid="login-button"]'),
     challenge: /just a moment|verify you are human|xác minh bạn là con người/i.test(head)
                || !!document.querySelector('iframe[src*="challenges.cloudflare.com"]'),
-    busy: !!document.querySelector('[data-testid="stop-button"]'),
+    busy: !!document.querySelector('[data-testid="stop-button"]')
+          || !!(primary && primary.type !== 'submit' && !primary.hasAttribute('data-composer-voice-start')),
     ready: !!(send && !send.disabled),
-    msgs: [...document.querySelectorAll('[data-message-author-role="assistant"]')].map(e => e.innerText),
+    msgs: msgs.map(e => e.innerText),
+    att: document.querySelector('form') ? document.querySelector('form').querySelectorAll('img').length : 0,
   };
-})()"""
+})()""" % (SEND, BOX)
 
 
 class ChatGPTError(RuntimeError):
@@ -77,7 +89,8 @@ def _page(launch=True):
     elif not _alive():
         return None
     tabs = [t for t in requests.get(_base() + '/json/list', timeout=5).json() if t.get('type') == 'page']
-    tab = next((t for t in tabs if 'chatgpt.com' in t.get('url', '')), None)
+    # chat tabs only: chatgpt.com also serves extension/welcome pages under /work/
+    tab = next((t for t in tabs if t.get('url', '').startswith('https://chatgpt.com/') and '/work/' not in t['url']), None)
     if not tab:
         tab = requests.put(_base() + '/json/new?' + urllib.parse.quote(CFG.chatgpt_url, safe=':/?=&'), timeout=5).json()
     return CDP(tab['webSocketDebuggerUrl'], timeout=60)
@@ -154,22 +167,31 @@ def chat(prompt, images=(), timeout=600):
         try:
             page.send('Page.navigate', {'url': CFG.chatgpt_url})  # a fresh chat each time
             time.sleep(1)
-            s = _wait(page, lambda s: s.get('box') or s.get('login'), 40, 'mở trang')
+            s = _wait(page, lambda s: (s.get('box') and not s.get('msgs')) or s.get('login'), 40, 'mở chat mới')
             _check(s)
-            before = len(s.get('msgs') or [])
-            page.js("document.querySelector('#prompt-textarea').focus()")
+            before = 0
+            # ChatGPT keeps unsent drafts: select the draft so the prompt replaces it
+            page.js(f"document.querySelector({json.dumps(BOX)}).focus(); document.execCommand('selectAll')")
             page.send('Input.insertText', {'text': prompt})
             files = data_files(images, tmp)
             if files:
-                found = page.send('Runtime.evaluate', {'expression':
-                    "document.querySelector('input[type=file][accept*=\"image\"]') || document.querySelector('input[type=file]')"})
-                oid = found.get('result', {}).get('result', {}).get('objectId')
-                if not oid:
-                    raise ChatGPTError('Không tìm thấy chỗ đính ảnh trên ChatGPT')
-                page.send('DOM.setFileInputFiles', {'files': files, 'objectId': oid})
-                time.sleep(2)  # uploads disable the send button only after they start
+                base = _state(page).get('att', 0)
+                for _ in range(3):  # the composer remounts right after load and drops files set on the old input
+                    found = page.send('Runtime.evaluate', {'expression': FILE_JS})
+                    oid = found.get('result', {}).get('result', {}).get('objectId')
+                    if not oid:
+                        raise ChatGPTError('Không tìm thấy chỗ đính ảnh trên ChatGPT')
+                    page.send('DOM.setFileInputFiles', {'files': files, 'objectId': oid})
+                    try:
+                        _wait(page, lambda s: s.get('att', 0) >= base + len(files), 10, 'đính ảnh')
+                        break
+                    except ChatGPTError:
+                        continue
+                else:
+                    raise ChatGPTError('ChatGPT chưa nhận ảnh đính kèm')
+                time.sleep(1)  # uploads disable the send button only after they start
             _wait(page, lambda s: s.get('ready'), 180, 'tải ảnh lên')
-            page.js("document.querySelector('[data-testid=\"send-button\"]').click()")
+            page.js(f"document.querySelector({json.dumps(SEND)}).click()")
             _wait(page, lambda s: s.get('busy') or pick_reply(before, s.get('msgs') or []) is not None, 30, 'gửi tin nhắn')
             last, stable, end = None, 0, time.monotonic() + timeout
             while time.monotonic() < end:
