@@ -117,7 +117,7 @@ class Config:
 
     # 生成
     image_timeout: int = field(default_factory=lambda: int(_env("MUSE2API_IMAGE_TIMEOUT", "240")))
-    video_timeout: int = field(default_factory=lambda: int(_env("MUSE2API_VIDEO_TIMEOUT", "600")))
+    video_timeout: int = field(default_factory=lambda: int(_env("MUSE2API_VIDEO_TIMEOUT", "1200")))
     # Videos in data/media older than this are deleted automatically; 0 disables.
     media_retention_days: int = field(default_factory=lambda: int(_env("MUSE2API_MEDIA_RETENTION_DAYS", "30")))
     chat_timeout: int = field(default_factory=lambda: int(_env("MUSE2API_CHAT_TIMEOUT", "600")))
