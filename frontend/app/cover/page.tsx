@@ -235,7 +235,7 @@ export default function CoverPage() {
                         <Button size="sm" variant="outline" onClick={openGpt} disabled={!!busy}>Mở ChatGPT để đăng nhập</Button>
                         <Button size="sm" variant="ghost" onClick={checkGpt}>Kiểm tra</Button>
                       </div>
-                      <p className="text-xs text-muted-foreground max-w-xs">OpenAI không cho tự động hóa ChatGPT web, tài khoản có thể bị khóa: nên dùng tài khoản phụ. ChatGPT lỗi thì tự dùng Muse.</p>
+                      <p className="text-xs text-muted-foreground max-w-xs">Server trên VPS: chạy 05_MO_CHATGPT.bat trên PC (mở Chrome ChatGPT và nối lên VPS), giữ cửa sổ đó mở. OpenAI không cho tự động hóa ChatGPT web, tài khoản có thể bị khóa: nên dùng tài khoản phụ. ChatGPT lỗi thì tự dùng Muse.</p>
                     </div>
                   )}
                   <div className="space-y-1">

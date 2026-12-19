@@ -64,3 +64,9 @@ cd /opt/muse2api && git pull
 cd frontend && npm ci && npm run build
 sudo systemctl restart muse2api
 ```
+
+## ChatGPT web cho Cover (tùy chọn)
+VPS không có màn hình nên không tự mở Chrome ChatGPT. Chrome chạy trên PC và nối lên VPS qua đường hầm SSH:
+- Trên PC chạy `05_MO_CHATGPT.bat`: mở Chrome ChatGPT (hồ sơ `%USERPROFILE%\muse2api-profiles\chatgpt`) và `ssh -N -R 19211:127.0.0.1:19211 <vps>`. Lần đầu hỏi tài khoản SSH của VPS, lưu vào `chatgpt_vps.txt`.
+- Cổng 19211 chỉ mở trên 127.0.0.1 của VPS (không cần mở firewall). Ai có quyền shell trên VPS đều điều khiển được Chrome đó.
+- PC tắt hoặc đường hầm đứt: Cover tự dùng Muse.

@@ -11,7 +11,7 @@ import base64
 import json
 import os
 import subprocess
-import tempfile
+import sys
 import threading
 import time
 import urllib.parse
@@ -68,9 +68,21 @@ def _alive():
         return False
 
 
+def can_launch():
+    """Only a machine with a screen can open the login window. A VPS instead reaches the
+    user's PC Chrome through an SSH reverse tunnel on the same port."""
+    return os.name == 'nt' or sys.platform == 'darwin' or bool(os.environ.get('DISPLAY'))
+
+
+TUNNEL_HELP = ('Chưa thấy Chrome ChatGPT. Trên PC: chạy 05_MO_CHATGPT.bat (mở Chrome ChatGPT và đường hầm '
+               'ssh -N -R {port}:127.0.0.1:{port} lên VPS), giữ cửa sổ đó mở, rồi bấm Kiểm tra')
+
+
 def _launch():
     if _alive():
         return
+    if not can_launch():
+        raise ChatGPTError(TUNNEL_HELP.format(port=CFG.chatgpt_cdp_port))
     os.makedirs(profile_dir(), exist_ok=True)
     subprocess.Popen([CFG.chromium, f'--remote-debugging-port={CFG.chatgpt_cdp_port}', '--remote-allow-origins=*',
                       f'--user-data-dir={profile_dir()}', '--no-first-run', '--no-default-browser-check',
@@ -131,17 +143,31 @@ def status():
     return {'running': True, 'logged_in': bool(s.get('box') and not s.get('login')), 'challenge': bool(s.get('challenge'))}
 
 
-def data_files(images, folder):
-    """Data URLs -> image files Chrome can attach (it only takes paths)."""
+def image_payload(images):
+    """Data URLs -> {name, mime, b64}. Files are built inside the page, so Chrome may run on
+    another machine than this server (the PC behind the SSH tunnel)."""
     out = []
     for n, img in enumerate(images):
         head, _, b64 = str(img).partition(',')
-        ext = 'png' if 'png' in head else 'webp' if 'webp' in head else 'jpg'
-        path = os.path.join(folder, f'image_{n + 1}.{ext}')
-        with open(path, 'wb') as f:
-            f.write(base64.b64decode(b64))
-        out.append(path)
+        mime = head[5:].split(';')[0] if head.startswith('data:') else 'image/jpeg'
+        ext = {'image/png': 'png', 'image/webp': 'webp'}.get(mime, 'jpg')
+        out.append({'name': f'image_{n + 1}.{ext}', 'mime': mime, 'b64': b64})
     return out
+
+
+ATTACH_JS = """((images) => {
+  const input = %s;
+  if (!input) return false;
+  const dt = new DataTransfer();
+  for (const im of images) {
+    const bin = atob(im.b64), bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    dt.items.add(new File([bytes], im.name, {type: im.mime}));
+  }
+  input.files = dt.files;
+  input.dispatchEvent(new Event('change', {bubbles: true}));
+  return true;
+})(%s)"""
 
 
 def pick_reply(before, msgs):
@@ -162,7 +188,7 @@ def _wait(page, ok, seconds, what):
 
 
 def chat(prompt, images=(), timeout=600):
-    with _lock, tempfile.TemporaryDirectory() as tmp:
+    with _lock:
         page = _page()
         try:
             page.send('Page.navigate', {'url': CFG.chatgpt_url})  # a fresh chat each time
@@ -173,15 +199,12 @@ def chat(prompt, images=(), timeout=600):
             # ChatGPT keeps unsent drafts: select the draft so the prompt replaces it
             page.js(f"document.querySelector({json.dumps(BOX)}).focus(); document.execCommand('selectAll')")
             page.send('Input.insertText', {'text': prompt})
-            files = data_files(images, tmp)
+            files = image_payload(images)
             if files:
                 base = _state(page).get('att', 0)
                 for _ in range(3):  # the composer remounts right after load and drops files set on the old input
-                    found = page.send('Runtime.evaluate', {'expression': FILE_JS})
-                    oid = found.get('result', {}).get('result', {}).get('objectId')
-                    if not oid:
+                    if page.js(ATTACH_JS % (FILE_JS, json.dumps(files)), timeout=120) is not True:
                         raise ChatGPTError('Không tìm thấy chỗ đính ảnh trên ChatGPT')
-                    page.send('DOM.setFileInputFiles', {'files': files, 'objectId': oid})
                     try:
                         _wait(page, lambda s: s.get('att', 0) >= base + len(files), 10, 'đính ảnh')
                         break

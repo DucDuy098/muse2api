@@ -25,3 +25,4 @@ Thumbs.db
 
 # leftovers of test runs that crashed before TemporaryDirectory cleanup
 /tmp*/
+chatgpt_vps.txt

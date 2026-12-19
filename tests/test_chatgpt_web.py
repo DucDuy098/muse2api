@@ -1,5 +1,4 @@
 import base64
-from pathlib import Path
 
 import chatgpt_web as cw
 
@@ -10,13 +9,21 @@ def test_pick_reply_waits_for_a_new_answer():
     assert cw.pick_reply(0, []) is None
 
 
-def test_data_files_decode_images(tmp_path):
+def test_image_payload_keeps_bytes_and_type():
     raw = b'\xff\xd8jpegbytes'
     url = 'data:image/jpeg;base64,' + base64.b64encode(raw).decode()
     png = 'data:image/png;base64,' + base64.b64encode(b'png').decode()
-    paths = cw.data_files([url, png], str(tmp_path))
-    assert [Path(p).suffix for p in paths] == ['.jpg', '.png']
-    assert Path(paths[0]).read_bytes() == raw
+    out = cw.image_payload([url, png])
+    assert [(x['name'], x['mime']) for x in out] == [('image_1.jpg', 'image/jpeg'), ('image_2.png', 'image/png')]
+    assert base64.b64decode(out[0]['b64']) == raw
+
+
+def test_headless_server_asks_for_the_pc_tunnel(monkeypatch):
+    import pytest
+    monkeypatch.setattr(cw, '_alive', lambda: False)
+    monkeypatch.setattr(cw, 'can_launch', lambda: False)
+    with pytest.raises(cw.ChatGPTError, match='ssh -N -R 19211:127.0.0.1:19211'):
+        cw._launch()
 
 
 def test_check_messages():
