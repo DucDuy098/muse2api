@@ -10,6 +10,8 @@ from __future__ import annotations
 import base64
 import json
 import os
+import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -53,8 +55,23 @@ class ChatGPTError(RuntimeError):
     pass
 
 
-def _base():
-    return f'http://127.0.0.1:{CFG.chatgpt_cdp_port}'
+_host = '127.0.0.1'
+
+
+def docker_gateway(route_file='/proc/net/route'):
+    """The host's address seen from inside a container (default route), or None outside Linux."""
+    try:
+        for line in open(route_file).read().splitlines()[1:]:
+            f = line.split()
+            if len(f) > 2 and f[1] == '00000000':
+                return socket.inet_ntoa(struct.pack('<L', int(f[2], 16)))
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _base(host=None):
+    return f'http://{host or _host}:{CFG.chatgpt_cdp_port}'
 
 
 def profile_dir():
@@ -62,10 +79,18 @@ def profile_dir():
 
 
 def _alive():
-    try:
-        return 'webSocketDebuggerUrl' in http_json(_base() + '/json/version', timeout=1)
-    except Exception:
-        return False
+    """Chrome on this machine, or (server in Docker) the tunnel listening on the Docker host."""
+    global _host
+    for host in dict.fromkeys(['127.0.0.1', docker_gateway()]):
+        if not host:
+            continue
+        try:
+            if 'webSocketDebuggerUrl' in http_json(_base(host) + '/json/version', timeout=1):
+                _host = host
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def can_launch():

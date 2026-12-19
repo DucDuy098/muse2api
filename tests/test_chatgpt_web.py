@@ -33,3 +33,12 @@ def test_check_messages():
     with pytest.raises(cw.ChatGPTError, match='đăng nhập'):
         cw._check({'box': True, 'login': True})
     cw._check({'box': True})
+
+
+def test_docker_gateway_reads_default_route(tmp_path):
+    route = tmp_path / 'route'
+    route.write_text('Iface\tDestination\tGateway\tFlags\n'
+                     'eth0\t0001000A\t00000000\t0001\n'
+                     'eth0\t00000000\t0101000A\t0003\n')
+    assert cw.docker_gateway(str(route)) == '10.0.1.1'
+    assert cw.docker_gateway(str(tmp_path / 'missing')) is None
