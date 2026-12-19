@@ -342,6 +342,10 @@ Trả lời đúng 3 phần với các dòng phân cách sau, không thêm gì k
 (ghi chú ngắn tiếng Việt: những gì phát hiện ở khung đầu, rủi ro với Muse như gương lớn, túi nhỏ khi nhảy, thoại dài)"""
 
 
+STALE_MSG = ('Đoạn {n}: prompt được viết trước khi đổi nhân vật/sản phẩm nên vẫn mô tả người/sản phẩm cũ. '
+             'Bấm "Viết prompt cho tất cả đoạn" rồi tạo lại.')
+
+
 def cast_block(lines):
     """Library characters/products that replace the source ones. Video numbering: Image 1 = start frame,
     library images from 2; in the chat message they are one later (sheet and grid come first)."""
@@ -1243,6 +1247,8 @@ def install(g):
             seg = seg_of(p, i)
             if not seg.get('prompt', '').strip():
                 raise HTTPException(400, f'Đoạn {i + 1} chưa có prompt')
+            if seg.get('cast_stale'):
+                raise HTTPException(409, STALE_MSG.format(n=i + 1))
             if (seg.get('autofix') or {}).get('status') == 'running':
                 raise HTTPException(409, 'Vòng tự sửa của đoạn này đang chạy')
             if seg.get('waiting_chain') or (latest(seg) or {}).get('status') in ('queued', 'processing'):
@@ -1370,13 +1376,14 @@ def install(g):
                 for i in range(n):
                     if stopping():
                         raise InterruptedError
-                    if not load(pid)['segments'][i].get('prompt', '').strip():
+                    seg_i = load(pid)['segments'][i]
+                    if not seg_i.get('prompt', '').strip() or seg_i.get('cast_stale'):
                         upd(step=f'Muse viết prompt đoạn {i + 1}/{n}')
                         asyncio.run(write_core(pid, i, lang))
                         log(f'Đã viết prompt đoạn {i + 1}')
                 p = load(pid)
                 cleaned = 0
-                if req.clean and p.get('cast', {}).get('characters'):
+                if req.clean and (p.get('cast', {}).get('characters') or p.get('cast', {}).get('product')):
                     for i, seg in enumerate(p['segments']):
                         if stopping():
                             raise InterruptedError
@@ -1546,7 +1553,13 @@ def install(g):
             raise HTTPException(404, 'Không tìm thấy sản phẩm trong thư viện')
         with lock:
             p = load(pid)
-            p['cast'] = {'characters': chars, 'product': req.product}
+            cast = {'characters': chars, 'product': req.product}
+            if cast != (p.get('cast') or {'characters': [], 'product': None}):
+                # Written prompts describe the old person/product (e.g. the source's red nails): they must be rewritten.
+                for seg in p['segments']:
+                    if seg.get('prompt', '').strip():
+                        seg['cast_stale'] = True
+            p['cast'] = cast
             save(p)
         return view(p)
 
@@ -1592,7 +1605,8 @@ def install(g):
             raise HTTPException(502, str(exc))
         with lock:
             p = load(pid)
-            seg_of(p, i).update(prompt=parts['video'], image_prompt=parts['image'], warnings=join_note(note, parts['notes']))
+            seg_of(p, i).update(prompt=parts['video'], image_prompt=parts['image'], warnings=join_note(note, parts['notes']),
+                                cast_stale=False)
             save(p)
         return view(p)
 
@@ -1626,7 +1640,7 @@ def install(g):
             raise HTTPException(502, str(exc))
         with lock:
             p = load(pid)
-            seg_of(p, i).update(prompt=parts['video'], warnings=join_note(note, parts['changes']))
+            seg_of(p, i).update(prompt=parts['video'], warnings=join_note(note, parts['changes']), cast_stale=False)
             save(p)
         return view(p)
 
@@ -1756,6 +1770,8 @@ def install(g):
             seg = seg_of(p, i)
             if not seg.get('prompt', '').strip():
                 raise HTTPException(400, f'Đoạn {i + 1} chưa có prompt')
+            if seg.get('cast_stale'):
+                raise HTTPException(409, STALE_MSG.format(n=i + 1))
             if seg.get('waiting_chain') or (latest(seg) or {}).get('status') in ('queued', 'processing'):
                 raise HTTPException(409, f'Đoạn {i + 1} đang tạo, chờ xong')
             if chains(seg, i):

@@ -391,6 +391,14 @@ def test_product_library_and_cover_cast_references(tmp_path):
     assert v.reference_roles == ['first_frame', 'character', 'character', 'reference'] and v.reference_images[1] == PNG
     assert p['segments'][0]['attempts'][0]['cast'] == ['Lan', 'Serum']
 
+    # changing the cast after writing: the old prompt still describes the old product, so generating is refused
+    p = c.patch(f'/admin/cover/{pid}/cast', json={'characters': [char['id']]}).json()
+    assert p['segments'][0]['cast_stale'] is True
+    r = c.post(f'/admin/cover/{pid}/generate', json={'indexes': [0]})
+    assert r.status_code == 409 and 'trước khi đổi nhân vật/sản phẩm' in r.json()['detail']
+    assert c.post(f'/admin/cover/{pid}/segments/0/write', json={}).json()['segments'][0]['cast_stale'] is False
+    c.patch(f'/admin/cover/{pid}/cast', json={'characters': [char['id']], 'product': prod['id']})
+
     c.delete(f'/admin/products/{prod["id"]}')  # deleted library item is skipped, not an error
     assert [x['name'] for x in c.get(f'/admin/cover/{pid}').json()['cast_lines']] == ['Lan']
 
