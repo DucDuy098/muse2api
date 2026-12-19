@@ -889,13 +889,35 @@ def _run_generation(prompt: str, kind: str, timeout: int,
         GEN_LOCK.release()
 
 
-# (account_id, kind) -> monotonic time the account can't make that kind until (MuseLimitError.hold:
-# region 7d, weekly 24h, daily 6h). ponytail: in-memory; a restart forgets it, the next try re-detects it.
-LIMITED: dict[tuple[str, str], float] = {}
+# (account_id, kind) -> epoch time the account can't make that kind until (MuseLimitError.hold:
+# region 7d, weekly 24h, daily 6h). Saved to data/ so a redeploy doesn't retry known-bad accounts.
+LIMITS_FILE = os.path.join(CFG.data_dir, "account_limits.json")
+
+
+def _load_limits() -> dict[tuple[str, str], float]:
+    try:
+        with open(LIMITS_FILE, encoding="utf-8") as f:
+            return {tuple(k.split("|", 1)): float(v) for k, v in json.load(f).items() if v > time.time()}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+LIMITED: dict[tuple[str, str], float] = _load_limits()
+
+
+def _set_limit(account_id: str, kind: str, hold: float):
+    LIMITED[(account_id, kind)] = time.time() + hold
+    try:
+        tmp = LIMITS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({f"{a}|{k}": v for (a, k), v in LIMITED.items() if v > time.time()}, f)
+        os.replace(tmp, LIMITS_FILE)
+    except OSError as exc:
+        log.warning("Could not save account limits: %s", exc)  # in-memory copy still applies
 
 
 def _limited_ids(kind: str) -> set[str]:
-    now = time.monotonic()
+    now = time.time()
     ids = {aid for (aid, k), until in LIMITED.items() if k == kind and until > now}
     live = {a["id"] for a in store.accounts if a.get("enabled", True) and a.get("cookies")}
     return set() if live <= ids else ids  # all limited: try anyway (limit may have reset) instead of waiting
@@ -920,6 +942,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     last_exc = MuseLimitError(f"{last_exc} — chọn tài khoản khác hoặc Tự chọn tài khoản", hold=last_exc.hold)
                 break
             if attempt and not limit_hop and attempt >= 2: break
+            if limit_hop and deadline is not None:
+                deadline = max(deadline, time.monotonic() + 60)  # room to acquire; reset to full once switched
             if deadline is not None and time.monotonic() >= deadline:
                 raise MuseGenerationError("Đã hết thời gian chờ tổng, dừng thử lại")
             if attempt > 0:
@@ -945,6 +969,10 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     break
                 cur_acc = alt
                 log.info("【生图/视频自动切号】切换到备用账号 %s (%s) 重试...", cur_acc.get("label"), cur_acc["id"])
+                if limit_hop and deadline is not None:
+                    # Limit/region replies used up time on accounts that never generated; give the
+                    # next account the full window (video on a slow account needs ~6 of 10 min).
+                    deadline = time.monotonic() + max(1, timeout)
             try:
                 if on_account: on_account(cur_acc['id'])
                 refreshed = _renew_and_persist(cur_acc["id"], wake_vm=True, force=(attempt > 0))
@@ -975,7 +1003,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 engine.close_current_page()
             except MuseLimitError as exc:
                 last_exc = exc
-                LIMITED[(cur_acc["id"], kind)] = time.monotonic() + exc.hold
+                _set_limit(cur_acc["id"], kind, exc.hold)
                 store.mark(cur_acc["id"], True, f"Hết hạn mức {kind}: {str(exc)[:60]}")
                 log.warning("Account %s hit %s limit, switching", cur_acc["id"], kind)
                 try:

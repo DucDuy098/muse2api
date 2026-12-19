@@ -10,7 +10,8 @@ def test_limit_text_detected():
     assert limit_error("Đây là video con chó phơi nắng của bạn.") is None
 
 
-def test_limit_hops_only_in_auto_mode(monkeypatch):
+def test_limit_hops_only_in_auto_mode(monkeypatch, tmp_path):
+    monkeypatch.setattr(m, "LIMITS_FILE", str(tmp_path / "limits.json"))
     accs = [{"id": i, "label": i, "enabled": True, "cookies": {"c": 1}} for i in ("a", "b", "c")]
     monkeypatch.setattr(m.store, "accounts", accs)
     m.LIMITED.clear()
@@ -25,8 +26,13 @@ def test_limit_hops_only_in_auto_mode(monkeypatch):
             raise m.MuseGenerationError("busy")
         def release(self, aid): pass
 
-    def gen(cookies, prompt, account_id=None, **kw):
-        tried.append(account_id)
+    clock = [0.0]
+    monkeypatch.setattr(m.time, "monotonic", lambda: clock[0])
+    budgets = []
+
+    def gen(cookies, prompt, account_id=None, timeout=None, **kw):
+        tried.append(account_id); budgets.append(timeout)
+        clock[0] += 50  # each limited account burns 50s of a 60s window
         if account_id in ("a", "b"): raise MuseLimitError("Tài khoản hết hạn mức: daily video generation limit")
         return {"filename": "x.mp4", "size": 1, "kind": "video"}
 
@@ -47,4 +53,8 @@ def test_limit_hops_only_in_auto_mode(monkeypatch):
     res, used = m._run_generation_locked("p", "video", 60, on_account=switched.append)  # auto mode hops
     assert used == "c" and tried == ["a", "b", "c"] and switched == ["b", "c"]
     assert m._limited_ids("video") == {"a", "b"} and m._limited_ids("image") == set()
+    assert budgets[-1] >= 59  # account c gets the full window, not what a and b left over
+    m.LIMITED.clear()
+    m.LIMITED.update(m._load_limits())  # survives a restart
+    assert m._limited_ids("video") == {"a", "b"}
     m.LIMITED.clear()
