@@ -1111,6 +1111,7 @@ def install(g):
             reply, note = asyncio.run(vision_chat(judge_prompt(p, i, lines), [data_url(pdir(pid) / f'sheet_{i}.jpg'), data_url(out)]
                                                   + [r for r, _ in refs], p.get('brain', 'muse')))
             review = parse_judge(reply)
+            review['by'] = 'chatgpt' if p.get('brain') == 'chatgpt' and not note else 'muse'
             if note:
                 review['note'] = note
         a = next(x for x in load(pid)['segments'][i]['attempts'] if x['task_id'] == tid)

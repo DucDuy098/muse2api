@@ -9,7 +9,7 @@ export interface TakeScore {
   error?: string;
   score?: number; auto?: number; judge?: number | null; motion?: boolean;
   parts?: { label: string; delta: number }[];
-  review?: { scores: Record<string, number>; issues: string[] } | null;
+  review?: { scores: Record<string, number>; issues: string[]; by?: "muse" | "chatgpt"; note?: string } | null;
 }
 
 export interface Autofix {
@@ -30,7 +30,8 @@ export function ScoreView({ s }: { s: TakeScore }) {
     <details className="text-sm">
       <summary className="cursor-pointer">
         <span className="font-medium tabular-nums">Điểm {s.score}/100</span>
-        <span className="text-muted-foreground tabular-nums"> · máy {s.auto}{s.judge !== null && s.judge !== undefined ? ` · Muse ${s.judge}/10` : ""}</span>
+        <span className="text-muted-foreground tabular-nums"> · máy {s.auto}{s.judge !== null && s.judge !== undefined ? ` · ${s.review?.by === "chatgpt" ? "ChatGPT" : "Muse"} ${s.judge}/10` : ""}</span>
+        {s.review?.note && <span className="text-amber-600 dark:text-amber-400"> · ChatGPT lỗi, đã chấm bằng Muse</span>}
       </summary>
       <div className="mt-1 space-y-1 pl-4 text-xs">
         {s.parts && s.parts.length > 0 ? (
@@ -46,8 +47,9 @@ export function ScoreView({ s }: { s: TakeScore }) {
         )}
         {s.review && (
           <>
+            {s.review.note && <div className="text-amber-600 dark:text-amber-400">{s.review.note}</div>}
             <div className="text-muted-foreground tabular-nums">
-              Muse: {Object.entries(s.review.scores).map(([k, v]) => `${JUDGE_LABELS[k] ?? k} ${v}`).join(" · ")}
+              {s.review.by === "chatgpt" ? "ChatGPT" : "Muse"}: {Object.entries(s.review.scores).map(([k, v]) => `${JUDGE_LABELS[k] ?? k} ${v}`).join(" · ")}
             </div>
             {s.review.issues.length > 0 && <ul className="list-disc pl-4">{s.review.issues.map((x) => <li key={x}>{x}</li>)}</ul>}
           </>

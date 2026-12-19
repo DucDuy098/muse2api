@@ -790,3 +790,34 @@ def test_chatgpt_brain_and_fallback_to_muse(tmp_path, monkeypatch):
     monkeypatch.setattr(chatgpt_web, 'chat', down)
     seg = c.post(f'/admin/cover/{pid}/segments/0/write', json={}).json()['segments'][0]
     assert seg['prompt'] == 'prompt A' and seg['warnings'].startswith('ChatGPT lỗi (Chưa đăng nhập ChatGPT), đã dùng Muse.')
+
+
+@needs_ff
+def test_judge_names_the_brain_and_flags_fallback(tmp_path, monkeypatch):
+    import chatgpt_web
+    judge = '===SCORES===\nnhan_dang: 8\nchuyen_dong: 8\nbo_cuc: 8\nloi_hinh: 8\ntong: 8\n===ISSUES===\n- không'
+    write = '===VIDEO===\nprompt A\n===IMAGE===\nclean\n===NOTES===\nok'
+    c, calls = make_client(tmp_path, reply=lambda prompt: judge if '===SCORES===' in prompt else write)
+    src = tmp_path / 'in.mp4'
+    make_source(src)
+    pid = c.post('/admin/cover', files={'file': ('a.mp4', src.read_bytes(), 'video/mp4')}, data={'name': 'T'}).json()['id']
+    c.patch(f'/admin/cover/{pid}/brain', json={'brain': 'chatgpt'})
+    c.patch(f'/admin/cover/{pid}/segments/0', json={'prompt': 'prompt A'})
+    c.post(f'/admin/cover/{pid}/generate', json={'indexes': [0]})
+
+    def scored(chat):
+        monkeypatch.setattr(chatgpt_web, 'chat', chat)
+        c.post(f'/admin/cover/{pid}/segments/0/score', json={'track': False})
+        for _ in range(100):
+            s = c.get(f'/admin/cover/{pid}').json()['segments'][0]['attempts'][0]['score']
+            if s['status'] != 'running':
+                return s
+            time.sleep(0.1)
+
+    s = scored(lambda prompt, images, timeout=600: judge)
+    assert s['review']['by'] == 'chatgpt' and 'note' not in s['review'] and s['judge'] == 8
+
+    def down(*a, **k):
+        raise chatgpt_web.ChatGPTError('Chưa đăng nhập ChatGPT')
+    s = scored(down)
+    assert s['review']['by'] == 'muse' and s['review']['note'].startswith('ChatGPT lỗi') and s['judge'] == 8
