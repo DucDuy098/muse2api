@@ -75,6 +75,9 @@ class Config:
     extra_path: str = field(default_factory=lambda: _env("MUSE2API_EXTRA_PATH", "/snap/bin"))
     site_url: str = field(default_factory=lambda: _env("MUSE2API_SITE", "https://muse.ai/"))
     login_wait: int = field(default_factory=lambda: int(_env("MUSE2API_LOGIN_WAIT", "60")))
+    # Cover's optional ChatGPT brain: its own visible Chrome, never the Muse one
+    chatgpt_cdp_port: int = field(default_factory=lambda: int(_env("MUSE2API_CHATGPT_CDP_PORT", "19211")))
+    chatgpt_url: str = field(default_factory=lambda: _env("MUSE2API_CHATGPT_URL", "https://chatgpt.com/"))
 
     # 出站代理，给无头 Chromium 用（必须和导入 cookie 时登录用的出口 IP 一致，
     # 否则 muse.ai 会因 IP 跳变判定会话异常并返回 401）。

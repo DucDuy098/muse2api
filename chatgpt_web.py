@@ -1,0 +1,187 @@
+"""Drive a logged-in chatgpt.com tab as Cover's optional "brain".
+
+A visible Chrome with its own profile and port (never the headless Muse one):
+the user logs in there once. We only type into the page like a person would;
+no internal API, no anti-bot workarounds. A challenge page stops the call and
+tells the user to solve it in that window.
+"""
+from __future__ import annotations
+
+import base64
+import os
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.parse
+
+import requests
+
+from cdp import CDP, http_json
+from config import CFG
+
+_lock = threading.Lock()  # ponytail: one ChatGPT tab, one request at a time
+
+STATE_JS = r"""(() => {
+  const send = document.querySelector('[data-testid="send-button"]');
+  const head = (document.title + ' ' + ((document.body && document.body.innerText) || '').slice(0, 400));
+  return {
+    box: !!document.querySelector('#prompt-textarea'),
+    login: !!document.querySelector('[data-testid="login-button"]'),
+    challenge: /just a moment|verify you are human|xác minh bạn là con người/i.test(head)
+               || !!document.querySelector('iframe[src*="challenges.cloudflare.com"]'),
+    busy: !!document.querySelector('[data-testid="stop-button"]'),
+    ready: !!(send && !send.disabled),
+    msgs: [...document.querySelectorAll('[data-message-author-role="assistant"]')].map(e => e.innerText),
+  };
+})()"""
+
+
+class ChatGPTError(RuntimeError):
+    pass
+
+
+def _base():
+    return f'http://127.0.0.1:{CFG.chatgpt_cdp_port}'
+
+
+def profile_dir():
+    return os.path.join(CFG.profile_root, 'chatgpt')
+
+
+def _alive():
+    try:
+        return 'webSocketDebuggerUrl' in http_json(_base() + '/json/version', timeout=1)
+    except Exception:
+        return False
+
+
+def _launch():
+    if _alive():
+        return
+    os.makedirs(profile_dir(), exist_ok=True)
+    subprocess.Popen([CFG.chromium, f'--remote-debugging-port={CFG.chatgpt_cdp_port}', '--remote-allow-origins=*',
+                      f'--user-data-dir={profile_dir()}', '--no-first-run', '--no-default-browser-check',
+                      '--window-size=1280,900', CFG.chatgpt_url],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(60):
+        if _alive():
+            return
+        time.sleep(0.5)
+    raise ChatGPTError('Không mở được Chrome cho ChatGPT')
+
+
+def _page(launch=True):
+    if launch:
+        _launch()
+    elif not _alive():
+        return None
+    tabs = [t for t in requests.get(_base() + '/json/list', timeout=5).json() if t.get('type') == 'page']
+    tab = next((t for t in tabs if 'chatgpt.com' in t.get('url', '')), None)
+    if not tab:
+        tab = requests.put(_base() + '/json/new?' + urllib.parse.quote(CFG.chatgpt_url, safe=':/?=&'), timeout=5).json()
+    return CDP(tab['webSocketDebuggerUrl'], timeout=60)
+
+
+def _state(page):
+    s = page.js(STATE_JS)
+    return s if isinstance(s, dict) else {}
+
+
+def _check(s):
+    if s.get('challenge'):
+        raise ChatGPTError('ChatGPT đang yêu cầu xác minh; hãy xử lý trong cửa sổ Chrome ChatGPT rồi thử lại')
+    if s.get('login') or not s.get('box'):
+        raise ChatGPTError('Chưa đăng nhập ChatGPT; bấm "Mở ChatGPT để đăng nhập"')
+
+
+def open_login():
+    with _lock:
+        page = _page()
+        try:
+            page.send('Page.bringToFront')
+        finally:
+            page.close()
+
+
+def status():
+    try:
+        page = _page(launch=False)
+    except Exception:
+        page = None
+    if page is None:
+        return {'running': False, 'logged_in': False, 'challenge': False}
+    try:
+        s = _state(page)
+    finally:
+        page.close()
+    return {'running': True, 'logged_in': bool(s.get('box') and not s.get('login')), 'challenge': bool(s.get('challenge'))}
+
+
+def data_files(images, folder):
+    """Data URLs -> image files Chrome can attach (it only takes paths)."""
+    out = []
+    for n, img in enumerate(images):
+        head, _, b64 = str(img).partition(',')
+        ext = 'png' if 'png' in head else 'webp' if 'webp' in head else 'jpg'
+        path = os.path.join(folder, f'image_{n + 1}.{ext}')
+        with open(path, 'wb') as f:
+            f.write(base64.b64decode(b64))
+        out.append(path)
+    return out
+
+
+def pick_reply(before, msgs):
+    """The new answer, or None while ChatGPT has not added one past the `before` old ones."""
+    return msgs[-1] if len(msgs) > before else None
+
+
+def _wait(page, ok, seconds, what):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        s = _state(page)
+        if s.get('challenge'):
+            _check(s)
+        if ok(s):
+            return s
+        time.sleep(0.5)
+    raise ChatGPTError(f'ChatGPT quá thời gian chờ: {what}')
+
+
+def chat(prompt, images=(), timeout=600):
+    with _lock, tempfile.TemporaryDirectory() as tmp:
+        page = _page()
+        try:
+            page.send('Page.navigate', {'url': CFG.chatgpt_url})  # a fresh chat each time
+            time.sleep(1)
+            s = _wait(page, lambda s: s.get('box') or s.get('login'), 40, 'mở trang')
+            _check(s)
+            before = len(s.get('msgs') or [])
+            page.js("document.querySelector('#prompt-textarea').focus()")
+            page.send('Input.insertText', {'text': prompt})
+            files = data_files(images, tmp)
+            if files:
+                found = page.send('Runtime.evaluate', {'expression':
+                    "document.querySelector('input[type=file][accept*=\"image\"]') || document.querySelector('input[type=file]')"})
+                oid = found.get('result', {}).get('result', {}).get('objectId')
+                if not oid:
+                    raise ChatGPTError('Không tìm thấy chỗ đính ảnh trên ChatGPT')
+                page.send('DOM.setFileInputFiles', {'files': files, 'objectId': oid})
+                time.sleep(2)  # uploads disable the send button only after they start
+            _wait(page, lambda s: s.get('ready'), 180, 'tải ảnh lên')
+            page.js("document.querySelector('[data-testid=\"send-button\"]').click()")
+            _wait(page, lambda s: s.get('busy') or pick_reply(before, s.get('msgs') or []) is not None, 30, 'gửi tin nhắn')
+            last, stable, end = None, 0, time.monotonic() + timeout
+            while time.monotonic() < end:
+                s = _state(page)
+                if s.get('challenge'):
+                    _check(s)
+                reply = pick_reply(before, s.get('msgs') or [])
+                stable = stable + 1 if (reply and not s.get('busy') and reply == last) else 0
+                last = reply
+                if stable >= 3:
+                    return reply.strip()
+                time.sleep(1)
+            raise ChatGPTError('ChatGPT trả lời quá lâu')
+        finally:
+            page.close()

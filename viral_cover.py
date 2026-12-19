@@ -516,6 +516,10 @@ def parse_sections(text, keys=('VIDEO', 'IMAGE', 'NOTES')):
     return out
 
 
+def join_note(note, text):
+    return '\n'.join(x for x in (note, text) if x)
+
+
 def vague_words(prompt):
     low = (prompt or '').lower()
     return [w for w in VAGUE_WORDS if re.search(r'(?<!\w)' + re.escape(w) + r'(?!\w)', low)]
@@ -855,7 +859,18 @@ def install(g):
     def data_url(path):
         return 'data:image/jpeg;base64,' + base64.b64encode(Path(path).read_bytes()).decode()
 
-    async def vision_chat(prompt, images):
+    async def vision_chat(prompt, images, brain='muse'):
+        """(reply, note): ChatGPT web when the project picked it, Muse otherwise or when ChatGPT fails."""
+        if brain == 'chatgpt':
+            import chatgpt_web
+            try:
+                return await asyncio.to_thread(chatgpt_web.chat, prompt, images, int(CFG.chat_timeout)), ''
+            except Exception as exc:  # any ChatGPT failure: Muse still answers, and the user is told
+                note = f'ChatGPT lỗi ({exc}), đã dùng Muse.'
+                return await muse_chat(prompt, images), note
+        return await muse_chat(prompt, images), ''
+
+    async def muse_chat(prompt, images):
         acc = store.pick_account(rotate=True)
         if not acc:
             raise HTTPException(400, 'Không có tài khoản khả dụng, hãy nhập cookie trước')
@@ -1011,6 +1026,31 @@ def install(g):
             save(p)
         return view(p)
 
+    class BrainRequest(BaseModel):
+        brain: str = Field(pattern='^(muse|chatgpt)$')
+
+    @app.patch('/admin/cover/{pid}/brain')
+    def set_brain(pid: str, req: BrainRequest, _=Depends(member)):
+        with lock:
+            p = load(pid)
+            p['brain'] = req.brain
+            save(p)
+        return view(p)
+
+    @app.get('/admin/cover-chatgpt/status')
+    def chatgpt_status(_=Depends(member)):
+        import chatgpt_web
+        return chatgpt_web.status()
+
+    @app.post('/admin/cover-chatgpt/open')
+    def chatgpt_open(_=Depends(member)):
+        import chatgpt_web
+        try:
+            chatgpt_web.open_login()
+        except Exception as exc:
+            raise HTTPException(502, str(exc))
+        return chatgpt_web.status()
+
     @app.delete('/admin/cover/{pid}')
     def delete_project(pid: str, _=Depends(member)):
         shutil.rmtree(pdir(pid), ignore_errors=True)
@@ -1068,9 +1108,11 @@ def install(g):
             out = pdir(pid) / f'gen_sheet_{i}.jpg'
             segment_sheet(ff, Path(CFG.media_dir) / filename, out, 0, seg['end'] - seg['start'])
             refs, lines = cast_refs(p)
-            reply = asyncio.run(vision_chat(judge_prompt(p, i, lines), [data_url(pdir(pid) / f'sheet_{i}.jpg'), data_url(out)]
-                                            + [r for r, _ in refs]))
+            reply, note = asyncio.run(vision_chat(judge_prompt(p, i, lines), [data_url(pdir(pid) / f'sheet_{i}.jpg'), data_url(out)]
+                                                  + [r for r, _ in refs], p.get('brain', 'muse')))
             review = parse_judge(reply)
+            if note:
+                review['note'] = note
         a = next(x for x in load(pid)['segments'][i]['attempts'] if x['task_id'] == tid)
         res = score_take(a.get('check'), track, review)
         res['issues'] = [x['label'] for x in res['parts']] + (review['issues'] if review else [])
@@ -1540,15 +1582,16 @@ def install(g):
         seg_of(p, i)
         d = pdir(pid)
         refs, lines = cast_refs(p)
-        reply = await vision_chat(cover_prompt(p, i, lang, lines),
-                                  [data_url(d / f'sheet_{i}.jpg'), data_url(d / f'grid_{i}.jpg')] + [r for r, _ in refs])
+        reply, note = await vision_chat(cover_prompt(p, i, lang, lines),
+                                        [data_url(d / f'sheet_{i}.jpg'), data_url(d / f'grid_{i}.jpg')] + [r for r, _ in refs],
+                                        p.get('brain', 'muse'))
         try:
             parts = parse_sections(reply)
         except ValueError as exc:
             raise HTTPException(502, str(exc))
         with lock:
             p = load(pid)
-            seg_of(p, i).update(prompt=parts['video'], image_prompt=parts['image'], warnings=parts['notes'])
+            seg_of(p, i).update(prompt=parts['video'], image_prompt=parts['image'], warnings=join_note(note, parts['notes']))
             save(p)
         return view(p)
 
@@ -1573,15 +1616,16 @@ def install(g):
         except RuntimeError as exc:
             raise HTTPException(400, str(exc))
         refs, lines = cast_refs(p)
-        reply = await vision_chat(revise_prompt(p, i, issue, lang, lines),
-                                  [data_url(d / f'sheet_{i}.jpg'), data_url(out)] + [r for r, _ in refs])
+        reply, note = await vision_chat(revise_prompt(p, i, issue, lang, lines),
+                                        [data_url(d / f'sheet_{i}.jpg'), data_url(out)] + [r for r, _ in refs],
+                                        p.get('brain', 'muse'))
         try:
             parts = parse_sections(reply, ('VIDEO', 'CHANGES'))
         except ValueError as exc:
             raise HTTPException(502, str(exc))
         with lock:
             p = load(pid)
-            seg_of(p, i).update(prompt=parts['video'], warnings=parts['changes'])
+            seg_of(p, i).update(prompt=parts['video'], warnings=join_note(note, parts['changes']))
             save(p)
         return view(p)
 

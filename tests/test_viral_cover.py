@@ -766,3 +766,27 @@ def test_end_to_end_auto_cover_with_tracking_texts_and_restart(tmp_path, request
     c2, _ = make_client(tmp_path, reply)  # restart: a fresh app over the same data dir
     q = c2.get(f'/admin/cover/{pid}').json()
     assert q['assembly'] == p['assembly'] and q['auto']['status'] == 'done' and q['finish']['size'] == '1080'
+
+
+@needs_ff
+def test_chatgpt_brain_and_fallback_to_muse(tmp_path, monkeypatch):
+    import chatgpt_web
+    c, calls = make_client(tmp_path)
+    src = tmp_path / 'in.mp4'
+    make_source(src)
+    pid = c.post('/admin/cover', files={'file': ('a.mp4', src.read_bytes(), 'video/mp4')}, data={'name': 'T'}).json()['id']
+    assert c.patch(f'/admin/cover/{pid}/brain', json={'brain': 'gpt'}).status_code == 422
+    assert c.get(f'/admin/cover/{pid}').json().get('brain') is None  # old projects: Muse
+    assert c.patch(f'/admin/cover/{pid}/brain', json={'brain': 'chatgpt'}).json()['brain'] == 'chatgpt'
+
+    sent = []
+    monkeypatch.setattr(chatgpt_web, 'chat', lambda prompt, images, timeout=600: sent.append(images) or
+                        '=== VIDEO ===\nfrom gpt\n=== IMAGE ===\nimg\n=== NOTES ===\nok')
+    seg = c.post(f'/admin/cover/{pid}/segments/0/write', json={}).json()['segments'][0]
+    assert seg['prompt'] == 'from gpt' and seg['warnings'] == 'ok' and len(sent[0]) == 2 and not calls['chat']
+
+    def down(*a, **k):
+        raise chatgpt_web.ChatGPTError('Chưa đăng nhập ChatGPT')
+    monkeypatch.setattr(chatgpt_web, 'chat', down)
+    seg = c.post(f'/admin/cover/{pid}/segments/0/write', json={}).json()['segments'][0]
+    assert seg['prompt'] == 'prompt A' and seg['warnings'].startswith('ChatGPT lỗi (Chưa đăng nhập ChatGPT), đã dùng Muse.')
