@@ -36,7 +36,7 @@ function OptsForm({ o, set, disabled, hasCast }: { o: PipelineOpts; set: (o: Pip
       <label className="flex items-center gap-1">Tối đa
         <Input type="number" min={1} max={10} value={o.rounds} disabled={disabled} className="w-14" onChange={(e) => set({ ...o, rounds: Number(e.target.value) })} />vòng/đoạn
       </label>
-      <label className="flex items-center gap-1"><input type="checkbox" checked={o.judge} disabled={disabled} onChange={(e) => set({ ...o, judge: e.target.checked })} />Muse chấm</label>
+      <label className="flex items-center gap-1"><input type="checkbox" checked={o.judge} disabled={disabled} onChange={(e) => set({ ...o, judge: e.target.checked })} />AI chấm</label>
       <label className="flex items-center gap-1"><input type="checkbox" checked={o.track} disabled={disabled} onChange={(e) => set({ ...o, track: e.target.checked })} />Phân tích chuyển động</label>
       <label className="flex items-center gap-1" title={hasCast ? "" : "Chỉ khi thay nhân vật"}>
         <input type="checkbox" checked={o.clean} disabled={disabled} onChange={(e) => set({ ...o, clean: e.target.checked })} />Khung sạch có nhân vật mới
@@ -58,7 +58,7 @@ export function AutoPanel({ auto, busy, hasCast, onStart, onContinue, onStop }: 
   return (
     <div className="space-y-2 text-sm">
       <p className="text-xs text-muted-foreground">
-        Không chọn gì thì làm tay như các nút bên dưới. Hỗ trợ: Muse viết prompt (và khung sạch khi thay nhân vật) rồi dừng cho bạn duyệt.
+        Không chọn gì thì làm tay như các nút bên dưới. Hỗ trợ: AI viết prompt (và khung sạch khi thay nhân vật) rồi dừng cho bạn duyệt.
         Tự động: chạy luôn vòng tự sửa từng đoạn theo thứ tự rồi ghép, theo giới hạn lần tạo và ngân sách của dự án.
       </p>
       <OptsForm o={o} set={setO} disabled={running} hasCast={hasCast} />

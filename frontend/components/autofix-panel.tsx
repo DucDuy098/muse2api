@@ -42,7 +42,7 @@ export function ScoreView({ s }: { s: TakeScore }) {
         {s.motion === false && (
           <div className="text-amber-600">
             Chưa có phân tích chuyển động nên máy không so được độ giống gốc
-            {s.judge !== null && s.judge !== undefined ? "; điểm không vượt quá điểm Muse." : "."}
+            {s.judge !== null && s.judge !== undefined ? "; điểm không vượt quá điểm AI chấm." : "."}
           </div>
         )}
         {s.review && (
@@ -74,7 +74,7 @@ export function AutofixPanel({ af, busy, maxAttempts, onStart, onStop }: {
     <div className="space-y-2 rounded border border-border p-3 text-sm">
       <div className="font-medium">Vòng tự sửa</div>
       <p className="text-xs text-muted-foreground">
-        Tạo → chấm điểm → Muse sửa prompt theo lỗi → tạo lại, dừng khi đạt điểm mục tiêu hoặc hết vòng.
+        Tạo → chấm điểm → AI sửa prompt theo lỗi → tạo lại, dừng khi đạt điểm mục tiêu hoặc hết vòng.
         Mỗi vòng tốn 1 lượt tạo video; vẫn theo giới hạn {maxAttempts} lần/đoạn và ngân sách dự án. Giữ bản điểm cao nhất để ghép.
       </p>
       <div className="flex flex-wrap items-center gap-3">
@@ -84,7 +84,7 @@ export function AutofixPanel({ af, busy, maxAttempts, onStart, onStop }: {
         <label className="flex items-center gap-1">Tối đa
           <Input type="number" min={1} max={10} value={rounds} disabled={running} className="w-14" onChange={(e) => setRounds(Number(e.target.value))} />vòng
         </label>
-        <label className="flex items-center gap-1"><input type="checkbox" checked={judge} disabled={running} onChange={(e) => setJudge(e.target.checked)} />Muse chấm</label>
+        <label className="flex items-center gap-1"><input type="checkbox" checked={judge} disabled={running} onChange={(e) => setJudge(e.target.checked)} />AI chấm</label>
         <label className="flex items-center gap-1"><input type="checkbox" checked={track} disabled={running} onChange={(e) => setTrack(e.target.checked)} />Phân tích chuyển động</label>
         {running ? (
           <Button size="sm" variant="outline" disabled={af?.stop} onClick={onStop}>{af?.stop ? "Đang dừng…" : "Dừng"}</Button>

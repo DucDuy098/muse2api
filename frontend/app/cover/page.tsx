@@ -152,6 +152,7 @@ export default function CoverPage() {
   const setLimits = (lim: Project["limits"]) =>
     act("limits", () => api.patch<Project>(`/admin/cover/${p!.id}/limits`, lim), "Đã lưu giới hạn");
   const brain = p?.brain ?? "muse";
+  const brainName = brain === "chatgpt" ? "ChatGPT" : "Muse"; // who reads frames, writes prompts and judges
   const checkGpt = () => api.get<GptStatus>("/admin/cover-chatgpt/status").then(setGpt).catch(() => setGpt(null));
   useEffect(() => { if (brain === "chatgpt") checkGpt(); }, [brain]); // eslint-disable-line react-hooks/exhaustive-deps
   const setBrain = (b: string) => act("brain", () => api.patch<Project>(`/admin/cover/${p!.id}/brain`, { brain: b }));
@@ -274,7 +275,7 @@ export default function CoverPage() {
             <CardHeader><CardTitle className="text-base">Nhân vật và sản phẩm thay thế</CardTitle></CardHeader>
             <CardContent className="space-y-3 text-sm">
               <p className="text-muted-foreground">
-                Chọn từ thư viện để thay người và sản phẩm trong video mẫu. Ảnh mẫu được gửi kèm cho Muse khi viết prompt, khi tạo khung sạch và khi tạo video
+                Chọn từ thư viện để thay người và sản phẩm trong video mẫu. Ảnh mẫu được gửi kèm cho {brainName} khi viết prompt, cho Muse khi tạo khung sạch và khi tạo video
                 (tối đa 7 ảnh, sau khung hình đầu).
               </p>
               <div className="space-y-1">
@@ -388,7 +389,7 @@ export default function CoverPage() {
                       </div>
                     </div>
                     <div className="space-y-1">
-                      <div className="text-xs text-muted-foreground">Khung đầu {s.frame_t.toFixed(2)}s + lưới 10% (gửi Muse để đọc toạ độ)</div>
+                      <div className="text-xs text-muted-foreground">Khung đầu {s.frame_t.toFixed(2)}s + lưới 10% (gửi {brainName} để đọc toạ độ)</div>
                       <img src={`${file(`grid_${i}.jpg`)}?t=${s.frame_t}`} alt="Khung đầu có lưới" className="w-full rounded border" />
                     </div>
                   </div>
@@ -407,9 +408,9 @@ export default function CoverPage() {
                         onBlur={(e) => patch(i, { notes: e.target.value })}
                         placeholder="Trống = giữ như khung đầu. VD: thay bằng cô gái tóc ngắn, cầm chai serum xanh" />
                     </div>
-                    <Button onClick={() => act(`write${i}`, () => api.post<Project>(`/admin/cover/${p.id}/segments/${i}/write`, { lang }), "Muse đã viết prompt")}
+                    <Button onClick={() => act(`write${i}`, () => api.post<Project>(`/admin/cover/${p.id}/segments/${i}/write`, { lang }), `${brainName} đã viết prompt`)}
                       disabled={!!busy}>
-                      {busy === `write${i}` ? "Muse đang xem ảnh… (1–3 phút)" : s.prompt ? "Viết lại prompt" : "Viết prompt"}
+                      {busy === `write${i}` ? `${brainName} đang xem ảnh… (1–3 phút)` : s.prompt ? "Viết lại prompt" : "Viết prompt"}
                     </Button>
                   </div>
 
@@ -419,7 +420,7 @@ export default function CoverPage() {
                     </div>
                   )}
                   {s.warnings && <div className="text-sm rounded bg-muted p-2 whitespace-pre-wrap">{s.warnings}</div>}
-                  <Textarea rows={10} value={s.prompt} placeholder="Prompt video (Muse viết hoặc tự dán)"
+                  <Textarea rows={10} value={s.prompt} placeholder={`Prompt video (${brainName} viết hoặc tự dán)`}
                     onChange={(e) => setLocal(i, { prompt: e.target.value })} onBlur={(e) => patch(i, { prompt: e.target.value })} />
                   {s.vague.length > 0 && (
                     <div className="text-sm text-amber-600">Có từ chung chung Muse khó thực thi: {s.vague.join(", ")}. Nên thay bằng thông số máy quay/ánh sáng cụ thể.</div>
@@ -515,12 +516,12 @@ export default function CoverPage() {
                           </div>
                         ) : <div className="text-sm text-muted-foreground">Đang kiểm tra kỹ thuật…</div>}
                         {shown.score && <ScoreView s={shown.score} />}
-                        <Label>Chưa giống gốc? Mô tả lỗi để Muse so khung gốc với khung đã tạo và chỉ sửa phần lệch</Label>
+                        <Label>Chưa giống gốc? Mô tả lỗi để {brainName} so khung gốc với khung đã tạo và chỉ sửa phần lệch</Label>
                         <Textarea rows={3} value={issues[i] ?? ""} onChange={(e) => setIssues((x) => ({ ...x, [i]: e.target.value }))}
                           placeholder="VD: giây 4 máy tự zoom vào / tay phải thừa ngón / mặt đổi khi quay người / da như nhựa" />
                         <Button variant="outline" disabled={!!busy}
                           onClick={() => act(`rev${i}`, () => api.post<Project>(`/admin/cover/${p.id}/segments/${i}/revise`, { issue: issues[i] ?? "", lang }), "Đã sửa prompt; bấm Tạo lại đoạn này")}>
-                          {busy === `rev${i}` ? "Muse đang so sánh…" : "Sửa prompt theo lỗi"}
+                          {busy === `rev${i}` ? `${brainName} đang so sánh…` : "Sửa prompt theo lỗi"}
                         </Button>
                       </div>
                     </div>
