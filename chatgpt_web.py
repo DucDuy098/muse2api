@@ -35,7 +35,8 @@ STATE_JS = r"""(() => {
   const primary = document.querySelector('form button[data-composer-primary-action]');
   const send = document.querySelector('%s');
   const head = (document.title + ' ' + ((document.body && document.body.innerText) || '').slice(0, 400));
-  let msgs = [...document.querySelectorAll('[data-markdown-text-style="assistant-message"]')];
+  // ChatGPT later adds a hidden copy of each answer with its line breaks gone: read only what is shown
+  let msgs = [...document.querySelectorAll('[data-markdown-text-style="assistant-message"]')].filter(e => e.offsetParent !== null);
   if (!msgs.length) msgs = [...document.querySelectorAll('[data-message-author-role="assistant"]')];
   return {
     box: !!document.querySelector('%s'),
