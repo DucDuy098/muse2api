@@ -520,6 +520,12 @@ def parse_sections(text, keys=('VIDEO', 'IMAGE', 'NOTES')):
     return out
 
 
+def missing_cast(text, lines):
+    """Chosen characters/products a prompt never points at by their image number (Ảnh n / Image n)."""
+    return [c['name'] for c in lines or [] if c.get('images')
+            and not re.search(rf'(?:Ảnh|Image)\s*{c["images"][0]}(?!\d)', text or '', re.I)]
+
+
 def join_note(note, text):
     return '\n'.join(x for x in (note, text) if x)
 
@@ -1596,13 +1602,21 @@ def install(g):
         seg_of(p, i)
         d = pdir(pid)
         refs, lines = cast_refs(p)
-        reply, note = await vision_chat(cover_prompt(p, i, lang, lines),
-                                        [data_url(d / f'sheet_{i}.jpg'), data_url(d / f'grid_{i}.jpg')] + [r for r, _ in refs],
-                                        p.get('brain', 'muse'))
-        try:
-            parts = parse_sections(reply)
-        except ValueError as exc:
-            raise HTTPException(502, str(exc))
+        ask = cover_prompt(p, i, lang, lines)
+        images = [data_url(d / f'sheet_{i}.jpg'), data_url(d / f'grid_{i}.jpg')] + [r for r, _ in refs]
+        for retry in range(2):  # one more try when the prompt leaves out the chosen cast
+            reply, note = await vision_chat(ask, images, p.get('brain', 'muse'))
+            try:
+                parts = parse_sections(reply)
+            except ValueError as exc:
+                raise HTTPException(502, str(exc))
+            miss = sorted(set(missing_cast(parts['video'], lines) + (missing_cast(parts['image'], lines) if parts['image'] else [])))
+            if not miss:
+                break
+            ask = (cover_prompt(p, i, lang, lines) + '\nLần trước prompt bỏ quên ' + ', '.join(miss)
+                   + '. Viết lại: cả prompt video và prompt ảnh phải thay người/sản phẩm gốc bằng mục đã chọn và gọi đúng số ảnh.')
+        if miss:
+            note = join_note(note, 'Prompt chưa gọi tới mục đã chọn: ' + ', '.join(miss) + '. Bấm viết lại hoặc sửa tay.')
         with lock:
             p = load(pid)
             seg_of(p, i).update(prompt=parts['video'], image_prompt=parts['image'], warnings=join_note(note, parts['notes']),

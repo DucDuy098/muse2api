@@ -829,3 +829,31 @@ def test_judge_names_the_brain_and_flags_fallback(tmp_path, monkeypatch):
         raise chatgpt_web.ChatGPTError('Chưa đăng nhập ChatGPT')
     s = scored(down)
     assert s['review']['by'] == 'muse' and s['review']['note'].startswith('ChatGPT lỗi') and s['judge'] == 8
+
+
+def test_missing_cast_finds_unreferenced_items():
+    lines = [{'name': 'Lan', 'images': [2, 3]}, {'name': 'Serum', 'images': [4]}]
+    assert vc.missing_cast('Người giống Ảnh 2, cầm chai như ảnh 4.', lines) == []
+    assert vc.missing_cast('Woman like Image 2 holds a bottle.', lines) == ['Serum']
+    assert vc.missing_cast('Giữ nguyên cô gái, Ảnh 12 là nền.', lines) == ['Lan', 'Serum']  # Ảnh 12 is not Ảnh 2
+    assert vc.missing_cast('anything', []) == []
+
+
+@needs_ff
+def test_write_retries_once_when_prompt_ignores_the_cast(tmp_path):
+    replies = iter(['===VIDEO===\ngiữ nguyên cô gái gốc\n===IMAGE===\nsame woman\n===NOTES===\nok',
+                    '===VIDEO===\nngười giống Ảnh 2\n===IMAGE===\nwoman like Image 2\n===NOTES===\nok',
+                    '===VIDEO===\nvẫn cô gái gốc\n===IMAGE===\nsame woman\n===NOTES===\nok'] * 2)
+    c, calls = make_client(tmp_path, reply=lambda prompt: next(replies))
+    src = tmp_path / 'in.mp4'
+    make_source(src)
+    pid = c.post('/admin/cover', files={'file': ('a.mp4', src.read_bytes(), 'video/mp4')}).json()['id']
+    char = c.post('/admin/characters', json={'name': 'Lan', 'images': [PNG]}).json()
+    c.patch(f'/admin/cover/{pid}/cast', json={'characters': [char['id']]})
+
+    seg = c.post(f'/admin/cover/{pid}/segments/0/write', json={}).json()['segments'][0]
+    assert seg['prompt'] == 'người giống Ảnh 2' and seg['warnings'] == 'ok' and len(calls['chat']) == 2
+    assert 'bỏ quên Lan' in calls['chat'][1][0]
+
+    seg = c.post(f'/admin/cover/{pid}/segments/0/write', json={}).json()['segments'][0]  # ignores it twice
+    assert len(calls['chat']) == 4 and seg['warnings'].startswith('Prompt chưa gọi tới mục đã chọn: Lan.')
