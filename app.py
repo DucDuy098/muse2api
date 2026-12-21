@@ -927,9 +927,11 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | list[str] | None = None, deadline=None, on_account=None) -> tuple[dict, str | None]:
     remaining_wait = int(deadline - time.monotonic()) if deadline is not None else timeout
+    t_wait = time.time()
     acc = ACCOUNT_POOL.acquire(account_id=account_id,
                                preferred_id=getattr(engine, "current_acc_id", None),
                                timeout=max(1, remaining_wait), exclude=_limited_ids(kind))
+    t_acq = time.time()
     cur_acc = acc
     last_exc = None
     try:
@@ -975,6 +977,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     deadline = time.monotonic() + max(1, timeout)
             try:
                 if on_account: on_account(cur_acc['id'])
+                t_try = time.time()
                 refreshed = _renew_and_persist(cur_acc["id"], wake_vm=True, force=(attempt > 0))
                 if refreshed:
                     cur_acc = refreshed
@@ -986,6 +989,12 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                                       timeout=remaining, expires=cur_acc.get("cookies_exp"),
                                       account_id=cur_acc["id"], on_progress=on_progress,
                                       reference_image=reference_image)
+                gen = res.get("timing") or {}
+                # account_wait: queued for a free account; failed_tries: time spent on attempts that errored;
+                # renew: session refresh before the winning try (cached 10 min, longer when the VM wakes)
+                res["timing"] = {"account_wait": round(t_acq - t_wait, 1), "failed_tries": round(t_try - t_acq, 1),
+                                 "attempts": attempt + 1,
+                                 "renew": round(time.time() - t_try - sum(gen.values()), 1), **gen}
                 store.mark(cur_acc["id"], True, "")
                 _sync_cookies(cur_acc["id"])
                 from account_media import index_result
@@ -1312,6 +1321,7 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
             vurl = media_url(res["filename"])
             _task_update(task["id"], status="completed", progress=100, account=acc_id,
                               elapsed=round(time.time() - timing["t0"], 1),
+                              timing=res.get("timing"),
                               url=vurl,
                               video={"url": vurl},
                               result={"url": vurl,

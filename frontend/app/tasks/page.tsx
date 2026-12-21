@@ -225,6 +225,13 @@ export default function TasksPage() {
                             </div>
                             <div>Tạo lúc: {fmtTime(t.created_at)}</div>
                           </div>
+                          {t.timing && (
+                            <div className="text-xs text-muted-foreground">
+                              Thời gian ({t.elapsed}s): chờ tài khoản {t.timing.account_wait}s · lần thử lỗi {t.timing.failed_tries}s
+                              {t.timing.attempts > 1 && ` (${t.timing.attempts} lần)`} · gia hạn phiên {t.timing.renew}s · chuẩn bị/đính ảnh {t.timing.prep}s
+                              · <b>Muse tạo {t.timing.muse}s</b> · tải file {t.timing.fetch}s
+                            </div>
+                          )}
                           {t.status === "failed" && t.error && (
                             <div className="rounded border border-destructive/40 bg-destructive/10 p-3 space-y-2">
                               <div className="flex items-center gap-1.5 text-xs font-medium text-destructive">

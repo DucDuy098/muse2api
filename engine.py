@@ -1387,6 +1387,7 @@ class MuseEngine:
                  timeout: int = 240, expires: dict | None = None, account_id: str | None = None,
                  on_progress=None, reference_image: str | list[str] | None = None,
                  stop_event=None, thread_url=None, on_sent=None) -> dict:
+        t0 = time.time()
         self.ensure_page(cookies, expires, account_id=account_id)
         if thread_url:
             self.page.send("Page.navigate", {"url": thread_url})
@@ -1414,6 +1415,7 @@ class MuseEngine:
         if self._send(prompt) not in ("clicked", "enter-sent"):
             raise MuseGenerationError("Gửi prompt chưa được xác nhận, đã dừng tạo")
         if on_sent: on_sent()
+        t_sent = time.time()
         att = self._wait_attachment(
             baseline_src, timeout, expect, on_progress=on_progress,
             base_agent_cnt=base_agent_cnt, base_att_cnt=len(atts_before),
@@ -1422,8 +1424,12 @@ class MuseEngine:
         if not att:
             self._debug_dump("no-attachment")
             raise MuseGenerationError("Chờ tạo quá lâu, không thấy kết quả mới")
-
-        return self.retrieve_attachment(att, expect)
+        t_found = time.time()
+        res = self.retrieve_attachment(att, expect)
+        # seconds per phase: page/thread/upload before send, Muse working, fetching the file
+        res["timing"] = {"prep": round(t_sent - t0, 1), "muse": round(t_found - t_sent, 1),
+                         "fetch": round(time.time() - t_found, 1)}
+        return res
 
     def retrieve_attachment(self, att, expect):
         """Retrieve an existing result without generating it again."""

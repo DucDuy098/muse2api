@@ -52,6 +52,8 @@ def test_limit_hops_only_in_auto_mode(monkeypatch, tmp_path):
     switched = []
     res, used = m._run_generation_locked("p", "video", 60, on_account=switched.append)  # auto mode hops
     assert used == "c" and tried == ["a", "b", "c"] and switched == ["b", "c"]
+    tm = res["timing"]  # per-phase seconds reach the task; b (limited) then c (a was already excluded)
+    assert tm["attempts"] == 2 and {"account_wait", "failed_tries", "renew"} <= tm.keys()
     assert m._limited_ids("video") == {"a", "b"} and m._limited_ids("image") == set()
     assert budgets[-1] >= 59  # account c gets the full window, not what a and b left over
     m.LIMITED.clear()

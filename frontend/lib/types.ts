@@ -53,6 +53,8 @@ export interface Task {
   result?: { filename?: string; url?: string; bytes?: number; kind?: string } | null;
   url?: string;
   elapsed?: number;
+  // seconds per phase of a finished generation (set by the server since per-phase timing was added)
+  timing?: { account_wait: number; failed_tries: number; attempts: number; renew: number; prep: number; muse: number; fetch: number } | null;
 }
 
 export interface MediaItem {
