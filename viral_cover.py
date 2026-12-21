@@ -428,8 +428,13 @@ def cast_block(lines):
     return ('\nThay thế bắt buộc, lấy từ thư viện của người dùng:\n' + '\n'.join(rows) +
             '\nNgười trong video gốc phải được thay bằng nhân vật trên (nếu có), sản phẩm thay bằng sản phẩm trên (nếu có). '
             'Khi tạo video, Ảnh 1 là khung hình đầu và các ảnh mẫu mang số như trên: trong prompt video gọi đúng số ảnh '
-            '(ví dụ "người giống Ảnh 2"), giữ đúng khuôn mặt, tóc, trang phục của nhân vật và đúng hình dạng, màu, chữ trên nhãn '
-            'của sản phẩm theo ảnh; bố cục, chuyển động, nhịp giữ như video gốc. Không bịa chữ trên nhãn hay công dụng sản phẩm. '
+            '(ví dụ "người giống Ảnh 2"), giữ đúng khuôn mặt, tóc, vóc dáng của nhân vật và đúng hình dạng, màu, chữ trên nhãn '
+            'của sản phẩm theo ảnh; bố cục, chuyển động, nhịp giữ như video gốc. Không bịa chữ trên nhãn hay công dụng sản phẩm.\n'
+            'Giữ đúng câu chuyện theo thời gian của video gốc: sản phẩm thay thế chỉ xuất hiện ở đúng lúc, đúng chỗ mà sản phẩm gốc '
+            'xuất hiện trong đoạn này. Nếu đoạn này của bản gốc chưa có sản phẩm (cảnh "trước": cởi trần hoặc chưa mặc áo, '
+            'chưa thoa kem, tay không, chưa mở hộp...) thì giữ nguyên trạng thái đó, KHÔNG thêm sản phẩm, không đưa trạng thái đó '
+            'vào mục Cấm, và ghi rõ vào GHI CHÚ. Trang phục của nhân vật theo video gốc ở đoạn này; chỉ món nào là sản phẩm mới '
+            'lấy theo ảnh sản phẩm, không mặc quần áo trong ảnh mẫu nhân vật.\n'
             'Prompt ảnh khung đầu sạch cũng phải đặt nhân vật/sản phẩm thay thế vào đúng bố cục khung gốc '
             '(khi tạo ảnh, Ảnh 1 là khung gốc, các ảnh mẫu giữ cùng số).\n')
 
@@ -457,8 +462,11 @@ def replace_note(lines, prompt):
             f'match the face, hair and build of the reference images; clothing as described. One person in the old person\'s '
             f'place, no collage.')
     for c in prods:
-        out.append(f'Sản phẩm trong ảnh là {c["name"]} (Ảnh {nums(c)}): đúng hình dạng, màu, chữ trên nhãn; không bịa chữ.' if vi else
-                   f'The product is {c["name"]} (Image {nums(c)}): exact shape, colour and label text; invent no text.')
+        # a "before" frame (shirtless, bare hands) has no product yet: adding it here breaks the before/after story
+        out.append(f'Nếu Ảnh 1 có sản phẩm thì đó là {c["name"]} (Ảnh {nums(c)}): đúng hình dạng, màu, chữ trên nhãn; không bịa chữ. '
+                   f'Nếu Ảnh 1 chưa có sản phẩm (cảnh trước khi dùng/mặc) thì không thêm sản phẩm vào.' if vi else
+                   f'If Image 1 shows the product, it is {c["name"]} (Image {nums(c)}): exact shape, colour and label text; invent no '
+                   f'text. If Image 1 shows no product yet (the "before" moment), do not add it.')
     return '\n'.join(out)
 
 

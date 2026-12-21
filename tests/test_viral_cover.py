@@ -923,3 +923,14 @@ def test_motion_timeline_text():
     assert lines[-1].startswith('Chi tiết 1.00–1.50s') and lines[-1].count('|') == 3 and 'x 76% y 70%' in lines[-1]
     del src['hand_xy']  # cache from before hand positions were tracked
     assert 'không thấy tay' in mt.timeline(src, [(0, 0.25)])
+
+
+def test_cast_keeps_the_before_state_of_the_source():
+    # aff_test: the source opens shirtless and puts the shirt on later; the swap must not dress him from frame 0
+    lines = [{'kind': 'character', 'noun': 'nhân vật', 'name': 'ADAM', 'images': [2], 'look': ''},
+             {'kind': 'product', 'noun': 'sản phẩm', 'name': 'Áo ARM', 'images': [3], 'look': ''}]
+    block = vc.cast_block(lines)
+    assert 'chưa có sản phẩm' in block and 'KHÔNG thêm sản phẩm' in block and 'không đưa trạng thái đó' in block
+    assert 'không mặc quần áo trong ảnh mẫu nhân vật' in block
+    assert 'chưa có sản phẩm' in vc.replace_note(lines, 'Một người đứng trong phòng')
+    assert 'do not add it' in vc.replace_note(lines, 'A man stands in a hotel room')
