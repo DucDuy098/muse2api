@@ -24,6 +24,14 @@ export interface Account {
     extra_expires?: string;
     checked_at?: number;
   };
+  limits?: Record<string, number>; // kind -> epoch until which Muse refused that kind (usage/region limit)
+}
+
+export interface AccountDetail {
+  account: Account;
+  kinds: Record<string, { total: number; completed: number; failed: number; avg_elapsed: number | null; avg_muse: number | null }>;
+  recent: { id: string; kind?: string; status?: string; created_at?: number; elapsed?: number | null;
+            error: string; prompt: string; url?: string | null }[];
 }
 
 export interface AccountStats {
@@ -34,6 +42,7 @@ export interface AccountStats {
   error: number;
   expiring: number;
   expired: number;
+  limited?: number;
 }
 
 export interface Task {

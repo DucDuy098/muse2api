@@ -1715,9 +1715,50 @@ def admin_status(_=Depends(webauth.require_role("viewer"))):
 
 
 # ------------------------- 管理：账号池 -------------------------
+def _account_limits(aid: str) -> dict:
+    """{kind: epoch} this account can't make that kind until (weekly/daily/region limit seen on Muse)."""
+    now = time.time()
+    return {k: int(until) for (a, k), until in LIMITED.items() if a == aid and until > now}
+
+
 @app.get("/admin/accounts")
 def list_accounts(_=Depends(webauth.require_role("viewer"))):
-    return {"accounts": store.list_accounts(), "stats": store.stats()}
+    accounts = [a | {"limits": _account_limits(a["id"])} for a in store.list_accounts()]
+    return {"accounts": accounts,
+            "stats": store.stats() | {"limited": sum(1 for a in accounts if a["limits"])}}
+
+
+@app.get("/admin/accounts/{aid}/detail")
+def account_detail(aid: str, _=Depends(webauth.require_role("viewer"))):
+    """Per-account history from the task store: counts and average times per kind, recent tasks."""
+    acc = next((a for a in store.list_accounts() if a["id"] == aid), None)
+    if not acc:
+        raise HTTPException(404, "Tài khoản không tồn tại")
+    tasks = sorted((t for t in list(store.tasks.values()) if t.get("account") == aid),
+                   key=lambda t: t.get("created_at") or 0, reverse=True)
+    avg = lambda xs: round(sum(xs) / len(xs), 1) if xs else None
+    kinds = {}
+    for kind in sorted({t.get("kind") or "?" for t in tasks}):
+        ts = [t for t in tasks if (t.get("kind") or "?") == kind]
+        done = [t for t in ts if t.get("status") == "completed"]
+        kinds[kind] = {"total": len(ts), "completed": len(done),
+                       "failed": sum(1 for t in ts if t.get("status") == "failed"),
+                       "avg_elapsed": avg([t["elapsed"] for t in done if t.get("elapsed")]),
+                       "avg_muse": avg([t["timing"]["muse"] for t in done if (t.get("timing") or {}).get("muse")])}
+    recent = [{"id": t["id"], "kind": t.get("kind"), "status": t.get("status"), "created_at": t.get("created_at"),
+               "elapsed": t.get("elapsed"), "error": (t.get("error") or "")[:300], "prompt": (t.get("prompt") or "")[:200],
+               "url": t.get("url") or (t.get("result") or {}).get("url")} for t in tasks[:30]]
+    return {"account": acc | {"limits": _account_limits(aid)}, "kinds": kinds, "recent": recent}
+
+
+@app.delete("/admin/accounts/{aid}/limits")
+def clear_account_limits(aid: str, _=Depends(webauth.require_role("member"))):
+    """Forget the recorded usage limits, e.g. after the user sees the weekly quota has reset early."""
+    for key in [k for k in LIMITED if k[0] == aid]:
+        LIMITED.pop(key, None)
+    _set_limit(aid, "_", -1)  # rewrites the file without this account's entries (an expired entry is dropped)
+    LIMITED.pop((aid, "_"), None)
+    return {"ok": True, "limits": _account_limits(aid)}
 
 
 @app.post("/admin/accounts")
