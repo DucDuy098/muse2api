@@ -42,3 +42,8 @@ def test_docker_gateway_reads_default_route(tmp_path):
                      'eth0\t00000000\t0101000A\t0003\n')
     assert cw.docker_gateway(str(route)) == '10.0.1.1'
     assert cw.docker_gateway(str(tmp_path / 'missing')) is None
+
+
+def test_image_payload_names_video_as_file():
+    out = cw.image_payload(['data:image/png;base64,AAA', 'data:video/mp4;base64,BBB'])
+    assert [(x['name'], x['mime'], x['b64']) for x in out] == [('image_1.png', 'image/png', 'AAA'), ('file_2.mp4', 'video/mp4', 'BBB')]

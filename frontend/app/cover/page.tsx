@@ -39,7 +39,7 @@ interface Project {
   cast: { characters: string[]; product: string | null };
   cast_lines: { kind: "character" | "product"; id: string; name: string; images: number[]; dropped: number }[];
   limits: { max_attempts: number; budget: number }; used: number;
-  auto?: AutoState | null; parent?: string; variant_rows: VariantRow[]; lang?: "vi" | "en"; brain?: "muse" | "chatgpt";
+  auto?: AutoState | null; parent?: string; variant_rows: VariantRow[]; lang?: "vi" | "en"; brain?: "muse" | "chatgpt"; gpt_video?: boolean;
 }
 interface GptStatus { running: boolean; logged_in: boolean; challenge: boolean }
 interface ProjectRow { id: string; name: string; created: number; duration: number; segments: number }
@@ -236,6 +236,11 @@ export default function CoverPage() {
                         <Button size="sm" variant="outline" onClick={openGpt} disabled={!!busy}>Mở ChatGPT để đăng nhập</Button>
                         <Button size="sm" variant="ghost" onClick={checkGpt}>Kiểm tra</Button>
                       </div>
+                      <label className="flex items-center gap-2 text-sm">
+                        <input type="checkbox" checked={!!p.gpt_video} disabled={!!busy}
+                          onChange={(e) => act("brain", () => api.patch<Project>(`/admin/cover/${p.id}/brain`, { video: e.target.checked }))} />
+                        Gửi kèm video đoạn để ChatGPT tự trích khung (chậm hơn, cần bản có Python)
+                      </label>
                       <p className="text-xs text-muted-foreground max-w-xs">Server trên VPS: chạy 05_MO_CHATGPT.bat trên PC (mở Chrome ChatGPT và nối lên VPS), giữ cửa sổ đó mở. OpenAI không cho tự động hóa ChatGPT web, tài khoản có thể bị khóa: nên dùng tài khoản phụ. ChatGPT lỗi thì tự dùng Muse.</p>
                     </div>
                   )}

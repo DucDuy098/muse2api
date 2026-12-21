@@ -801,6 +801,19 @@ def test_chatgpt_brain_and_fallback_to_muse(tmp_path, monkeypatch):
     seg = c.post(f'/admin/cover/{pid}/segments/0/write', json={}).json()['segments'][0]
     assert seg['prompt'] == 'prompt A' and seg['warnings'].startswith('ChatGPT lỗi (Chưa đăng nhập ChatGPT), đã dùng Muse.')
 
+    # send the segment video too: attached last, prompt says so; a Muse fallback gets the images only
+    assert c.patch(f'/admin/cover/{pid}/brain', json={'video': True}).json()['gpt_video'] is True
+    asks = []
+    monkeypatch.setattr(chatgpt_web, 'chat', lambda prompt, images, timeout=600: asks.append((prompt, images)) or
+                        '=== VIDEO ===\nfrom gpt\n=== IMAGE ===\n\n=== NOTES ===\nok')
+    c.post(f'/admin/cover/{pid}/segments/0/write', json={})
+    prompt, images = asks[0]
+    assert images[-1].startswith('data:video/mp4;base64,') and 'File video đính kèm CUỐI CÙNG' in prompt
+    assert (tmp_path / 'cover' / pid / 'clip_0.mp4').stat().st_size > 1000
+    monkeypatch.setattr(chatgpt_web, 'chat', down)
+    c.post(f'/admin/cover/{pid}/segments/0/write', json={})
+    assert all(x.startswith('data:image') for x in calls['chat'][-1][1])
+
 
 @needs_ff
 def test_judge_names_the_brain_and_flags_fallback(tmp_path, monkeypatch):

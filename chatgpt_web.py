@@ -30,6 +30,8 @@ BOX = 'form .ProseMirror[contenteditable=true], #prompt-textarea'
 # the composer's own multi-image input; the first image/* input is a different (single) picker
 FILE_JS = ("document.querySelector('form input[type=file][accept=\"image/*\"][multiple]')"
            " || document.querySelector('form input[type=file][accept*=\"image\"][multiple]')")
+# the general "add files" input (no accept filter): a video sent here lands in ChatGPT's Python sandbox
+OTHER_FILE_JS = "document.querySelector('form input[type=file]:not([accept])[multiple]')"
 SEND = 'form button[data-composer-primary-action][type=submit], [data-testid="send-button"]'
 STATE_JS = r"""(() => {
   const primary = document.querySelector('form button[data-composer-primary-action]');
@@ -176,8 +178,8 @@ def image_payload(images):
     for n, img in enumerate(images):
         head, _, b64 = str(img).partition(',')
         mime = head[5:].split(';')[0] if head.startswith('data:') else 'image/jpeg'
-        ext = {'image/png': 'png', 'image/webp': 'webp'}.get(mime, 'jpg')
-        out.append({'name': f'image_{n + 1}.{ext}', 'mime': mime, 'b64': b64})
+        ext = {'image/png': 'png', 'image/webp': 'webp', 'video/mp4': 'mp4'}.get(mime, 'jpg')
+        out.append({'name': f'{"image" if mime.startswith("image/") else "file"}_{n + 1}.{ext}', 'mime': mime, 'b64': b64})
     return out
 
 
@@ -225,7 +227,9 @@ def chat(prompt, images=(), timeout=600):
             # ChatGPT keeps unsent drafts: select the draft so the prompt replaces it
             page.js(f"document.querySelector({json.dumps(BOX)}).focus(); document.execCommand('selectAll')")
             page.send('Input.insertText', {'text': prompt})
-            files = image_payload(images)
+            payload = image_payload(images)
+            files = [f for f in payload if f['mime'].startswith('image/')]
+            others = [f for f in payload if not f['mime'].startswith('image/')]
             if files:
                 base = _state(page).get('att', 0)
                 for _ in range(3):  # the composer remounts right after load and drops files set on the old input
@@ -239,6 +243,11 @@ def chat(prompt, images=(), timeout=600):
                 else:
                     raise ChatGPTError('ChatGPT chưa nhận ảnh đính kèm')
                 time.sleep(1)  # uploads disable the send button only after they start
+            if others:
+                # ponytail: no tile count for non-image files; the send button stays disabled while they upload
+                if page.js(ATTACH_JS % (OTHER_FILE_JS, json.dumps(others)), timeout=300) is not True:
+                    raise ChatGPTError('Không tìm thấy chỗ đính file trên ChatGPT')
+                time.sleep(3)
             _wait(page, lambda s: s.get('ready'), 180, 'tải ảnh lên')
             page.js(f"document.querySelector({json.dumps(SEND)}).click()")
             _wait(page, lambda s: s.get('busy') or pick_reply(before, s.get('msgs') or []) is not None, 30, 'gửi tin nhắn')

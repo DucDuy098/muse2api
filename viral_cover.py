@@ -221,6 +221,20 @@ def burst_sheets(ff, src, out_dir, i, scores, seg):
                       fps=BURST_FPS, width=300, max_cols=6)
 
 
+MAX_CLIP = 25 * 1024 * 1024  # bigger clips are not attached: the upload goes through the page as base64
+
+
+def segment_clip(ff, src, out, start, length):
+    """The segment as a small H.264 mp4 with sound, for a brain that can open video itself (ChatGPT)."""
+    run(ff, ['-ss', f'{start:.3f}', '-t', f'{length:.3f}', '-i', str(src), '-vf', "scale='min(720,iw)':-2",
+             '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '26', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '96k',
+             '-movflags', '+faststart', '-y', str(out)])
+
+
+VIDEO_NOTE = """
+File video đính kèm CUỐI CÙNG là chính đoạn này của video gốc ({L} giây, có tiếng nếu gốc có tiếng). Nếu bạn chạy được Python: mở file, trích khung 15–30 khung/giây quanh các chuyển động nhanh và điểm cắt nghi ngờ, so các khung liên tiếp, nghe nhịp nhạc; dùng kết quả đó thay cho phỏng đoán từ bảng khung. Ghi vào phần GHI CHÚ những giây đã xem kỹ và thấy gì. Không chạy được thì đọc từ các ảnh như bình thường."""
+
+
 def first_frame(ff, src, out_dir, i, t):
     """Full-res clean first frame (ASCII name, JPEG) + a 10% grid copy for reading coordinates."""
     run(ff, ['-ss', f'{t:.3f}', '-i', str(src), '-frames:v', '1', '-q:v', '2', '-y', str(out_dir / f'first_{i}.jpg')])
@@ -931,7 +945,7 @@ def install(g):
                 return await asyncio.to_thread(chatgpt_web.chat, prompt, images, int(CFG.chat_timeout)), ''
             except Exception as exc:  # any ChatGPT failure: Muse still answers, and the user is told
                 note = f'ChatGPT lỗi ({exc}), đã dùng Muse.'
-                return await muse_chat(prompt, images), note
+                return await muse_chat(prompt, [x for x in images if str(x).startswith('data:image')]), note
         return await muse_chat(prompt, images), ''
 
     async def muse_chat(prompt, images):
@@ -1091,13 +1105,17 @@ def install(g):
         return view(p)
 
     class BrainRequest(BaseModel):
-        brain: str = Field(pattern='^(muse|chatgpt)$')
+        brain: str | None = Field(default=None, pattern='^(muse|chatgpt)$')
+        video: bool | None = None  # ChatGPT only: also attach the segment's mp4 so it can extract frames itself
 
     @app.patch('/admin/cover/{pid}/brain')
     def set_brain(pid: str, req: BrainRequest, _=Depends(member)):
         with lock:
             p = load(pid)
-            p['brain'] = req.brain
+            if req.brain is not None:
+                p['brain'] = req.brain
+            if req.video is not None:
+                p['gpt_video'] = req.video
             save(p)
         return view(p)
 
@@ -1687,9 +1705,18 @@ def install(g):
         p = load(pid)
         d = pdir(pid)
         refs, lines = cast_refs(p)
-        ask = cover_prompt(p, i, lang, lines, motion)
         images = ([data_url(d / f'sheet_{i}.jpg'), data_url(d / f'grid_{i}.jpg')] + [r for r, _ in refs]
                   + [data_url(d / f'burst_{i}_{j}.jpg') for j in range(len(p['segments'][i].get('bursts') or []))])
+        extra = ''
+        if p.get('brain') == 'chatgpt' and p.get('gpt_video'):
+            seg = p['segments'][i]
+            clip = d / f'clip_{i}.mp4'
+            if not clip.is_file():
+                await asyncio.to_thread(segment_clip, need_ff(), d / p['source'], clip, seg['start'], seg['end'] - seg['start'])
+            if clip.stat().st_size <= MAX_CLIP:
+                images.append('data:video/mp4;base64,' + base64.b64encode(clip.read_bytes()).decode())
+                extra = VIDEO_NOTE.format(L=round(seg['end'] - seg['start'], 2))
+        ask = cover_prompt(p, i, lang, lines, motion) + extra
         for retry in range(2):  # one more try when the prompt leaves out the chosen cast
             reply, note = await vision_chat(ask, images, p.get('brain', 'muse'))
             try:
@@ -1699,7 +1726,7 @@ def install(g):
             miss = sorted(set(missing_cast(parts['video'], lines) + (missing_cast(parts['image'], lines) if parts['image'] else [])))
             if not miss:
                 break
-            ask = (cover_prompt(p, i, lang, lines, motion) + '\nLần trước prompt bỏ quên ' + ', '.join(miss)
+            ask = (cover_prompt(p, i, lang, lines, motion) + extra + '\nLần trước prompt bỏ quên ' + ', '.join(miss)
                    + '. Viết lại: cả prompt video và prompt ảnh phải thay người/sản phẩm gốc bằng mục đã chọn và gọi đúng số ảnh.')
         if miss:
             note = join_note(note, 'Prompt chưa gọi tới mục đã chọn: ' + ', '.join(miss) + '. Bấm viết lại hoặc sửa tay.')
