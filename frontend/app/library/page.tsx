@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { api, ApiError } from "@/lib/api";
 import type { MediaItem } from "@/lib/types";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { FilmDialog } from "@/components/film-dialog";
 
@@ -129,6 +129,9 @@ export default function LibraryPage() {
           ) : preview ? (
             <video src={api.base + preview.url} className="w-full max-h-[75vh]" controls autoPlay />
           ) : null}
+          {preview && (
+            <a href={api.base + preview.url} download={preview.name} className={buttonVariants({ variant: "outline", size: "sm" }) + " self-start"}>Tải xuống</a>
+          )}
         </DialogContent>
       </Dialog>
       {filmOpen && (

@@ -6,7 +6,7 @@ import { Trash2 } from "lucide-react";
 import { api, ApiError } from "@/lib/api";
 import type { Account, LibraryCharacter } from "@/lib/types";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { ComparePlayer } from "@/components/compare-player";
@@ -557,6 +557,9 @@ export default function CoverPage() {
                 {p.assembly?.status === "running" && <span className="text-muted-foreground">Đang ghép…</span>}
                 {!allDone && <span className="text-muted-foreground">Cần mọi đoạn có ít nhất một video tạo xong</span>}
                 {p.assembly?.status === "error" && <span className="text-destructive">{p.assembly.error}</span>}
+                {p.assembly?.status === "done" && p.assembly.url && (
+                  <a href={api.base + p.assembly.url} download={p.assembly.filename} className={buttonVariants({ variant: "outline", size: "sm" })}>Tải xuống bản ghép</a>
+                )}
               </div>
               {p.assembly?.status === "done" && p.assembly.url && (
                 <ComparePlayer key={p.assembly.filename} source={preview} take={api.base + p.assembly.url} start={0} length={p.info.duration} />
