@@ -591,7 +591,7 @@ def parse_sections(text, keys=('VIDEO', 'IMAGE', 'NOTES')):
 def missing_cast(text, lines):
     """Chosen characters/products a prompt never points at by their image number (Ảnh n / Image n)."""
     return [c['name'] for c in lines or [] if c.get('images')
-            and not re.search(rf'(?:Ảnh|Image)\s*{c["images"][0]}(?!\d)', text or '', re.I)]
+            and not re.search(rf'(?:Ảnh|Image)\s*(?:số\s*|#\s*)?{c["images"][0]}(?!\d)', text or '', re.I)]
 
 
 def join_note(note, text):
@@ -1717,17 +1717,23 @@ def install(g):
                 images.append('data:video/mp4;base64,' + base64.b64encode(clip.read_bytes()).decode())
                 extra = VIDEO_NOTE.format(L=round(seg['end'] - seg['start'], 2))
         ask = cover_prompt(p, i, lang, lines, motion) + extra
-        for retry in range(2):  # one more try when the prompt leaves out the chosen cast
+        # Muse gets one more try when the prompt leaves out the chosen cast. ChatGPT is asked once: a resend
+        # re-uploads every image (and the clip) into a new chat, minutes for a fix the user can ask for.
+        tries = 1 if p.get('brain') == 'chatgpt' else 2
+        resent = ''
+        for retry in range(tries):
             reply, note = await vision_chat(ask, images, p.get('brain', 'muse'))
             try:
                 parts = parse_sections(reply)
             except ValueError as exc:
                 raise HTTPException(502, str(exc))
             miss = sorted(set(missing_cast(parts['video'], lines) + (missing_cast(parts['image'], lines) if parts['image'] else [])))
-            if not miss:
+            if not miss or retry == tries - 1:
                 break
+            resent = f'Đã gửi lại lần 2 vì bản đầu quên {", ".join(miss)}.'
             ask = (cover_prompt(p, i, lang, lines, motion) + extra + '\nLần trước prompt bỏ quên ' + ', '.join(miss)
                    + '. Viết lại: cả prompt video và prompt ảnh phải thay người/sản phẩm gốc bằng mục đã chọn và gọi đúng số ảnh.')
+        note = join_note(resent, note)
         if miss:
             note = join_note(note, 'Prompt chưa gọi tới mục đã chọn: ' + ', '.join(miss) + '. Bấm viết lại hoặc sửa tay.')
         with lock:

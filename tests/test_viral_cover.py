@@ -716,7 +716,7 @@ def test_variants_assist_mode_and_batch_run(tmp_path):
 
     assert c.post(f'/admin/cover/{a}/auto/continue').status_code == 200
     p = wait(a, ('done', 'error', 'stopped'))
-    assert p['auto']['status'] == 'done' and p['assembly']['status'] == 'done', p['auto']
+    assert p['auto']['status'] == 'done' and p['assembly']['status'] == 'done', (p['auto'].get('error'), p['auto'].get('log'))
     assert [v.reference_roles[0] for v in calls['videos']] == ['first_frame', 'first_frame'] and len(calls['videos']) == 2
     assert all(s['chosen'] for s in p['segments'])
 
@@ -852,6 +852,7 @@ def test_missing_cast_finds_unreferenced_items():
     assert vc.missing_cast('Woman like Image 2 holds a bottle.', lines) == ['Serum']
     assert vc.missing_cast('Giữ nguyên cô gái, Ảnh 12 là nền.', lines) == ['Lan', 'Serum']  # Ảnh 12 is not Ảnh 2
     assert vc.missing_cast('anything', []) == []
+    assert vc.missing_cast('Like Image #2, holding the bottle from ảnh số 4.', lines) == []
 
 
 @needs_ff
@@ -867,11 +868,24 @@ def test_write_retries_once_when_prompt_ignores_the_cast(tmp_path):
     c.patch(f'/admin/cover/{pid}/cast', json={'characters': [char['id']]})
 
     seg = c.post(f'/admin/cover/{pid}/segments/0/write', json={}).json()['segments'][0]
-    assert seg['prompt'] == 'người giống Ảnh 2' and seg['warnings'] == 'ok' and len(calls['chat']) == 2
+    assert seg['prompt'] == 'người giống Ảnh 2' and len(calls['chat']) == 2
+    assert seg['warnings'] == 'Đã gửi lại lần 2 vì bản đầu quên Lan.' + chr(10) + 'ok'  # the resend is visible
     assert 'bỏ quên Lan' in calls['chat'][1][0]
 
     seg = c.post(f'/admin/cover/{pid}/segments/0/write', json={}).json()['segments'][0]  # ignores it twice
-    assert len(calls['chat']) == 4 and seg['warnings'].startswith('Prompt chưa gọi tới mục đã chọn: Lan.')
+    assert len(calls['chat']) == 4 and 'Prompt chưa gọi tới mục đã chọn: Lan.' in seg['warnings']
+
+    # ChatGPT: asked once (a resend re-uploads images and the clip), the gap is only reported
+    import chatgpt_web
+    sent = []
+    old = chatgpt_web.chat
+    chatgpt_web.chat = lambda prompt, images, timeout=600: sent.append(prompt) or '===VIDEO===' + chr(10) + 'cô gái gốc' + chr(10) + '===NOTES===' + chr(10) + 'ok'
+    try:
+        c.patch(f'/admin/cover/{pid}/brain', json={'brain': 'chatgpt'})
+        seg = c.post(f'/admin/cover/{pid}/segments/0/write', json={}).json()['segments'][0]
+    finally:
+        chatgpt_web.chat = old
+    assert len(sent) == 1 and seg['warnings'].startswith('Prompt chưa gọi tới mục đã chọn: Lan.')
 
 
 def test_find_bursts_catches_fast_move_and_hidden_cut():
