@@ -11,6 +11,7 @@ import json
 import math
 import re
 import shutil
+import statistics
 import subprocess
 import threading
 import time
@@ -25,6 +26,10 @@ MIN_SEG = 2.0
 CUT_SCORE = 0.3          # ffmpeg scene score that counts as a hard cut
 STRONG_MOTION = 0.02     # ponytail: mean scene score above this guesses "strong motion"; user can override per segment
 SHEET_FPS = 2
+BURST_FPS = 12           # dense sheet around fast moments: a 0.5s wheel turn is 1 tile at 2/s, 6 tiles here
+BURST_PAD = 0.5          # seconds kept before and after a fast moment
+BURST_MIN = 0.04         # ponytail: scene-score floor for a fast moment, picked by eye; tune on real clips
+MAX_BURSTS = 2           # dense sheets per segment (each is one more image for Muse)
 VIDEO_EXTS = {'.mp4', '.mov', '.webm', '.m4v'}
 TIERS = ('micro', 'strong')
 VAGUE_WORDS = ('cao cấp', 'sang trọng', 'tuyệt đẹp', 'điện ảnh', 'đầy cảm xúc', 'mượt mà', 'siêu thực', '8k',
@@ -182,12 +187,38 @@ def extract_frames(ff, src, out_dir):
     return [{'name': n, 't': round(k / SHEET_FPS, 2)} for k, n in enumerate(names)]
 
 
-def segment_sheet(ff, src, out, start, length):
-    n = max(1, math.ceil(length * SHEET_FPS))
-    cols = min(5, n)
+def segment_sheet(ff, src, out, start, length, fps=SHEET_FPS, width=240, max_cols=5):
+    n = max(1, math.ceil(length * fps))
+    cols = min(max_cols, n)
     rows = math.ceil(n / cols)
     run(ff, ['-ss', f'{start:.3f}', '-t', f'{length:.3f}', '-i', str(src), '-vf',
-             f'fps={SHEET_FPS},scale=240:-2,tile={cols}x{rows}', '-frames:v', '1', '-q:v', '4', '-y', str(out)])
+             f'fps={fps},scale={width}:-2,tile={cols}x{rows}', '-frames:v', '1', '-q:v', '4', '-y', str(out)])
+
+
+def find_bursts(scores, seg, n=MAX_BURSTS):
+    """Fast moments inside a segment (frame-difference spikes, hard cuts included: a hidden cut inside a fast
+    move is exactly what 2 frames/s misses) as ±BURST_PAD windows, strongest first, then in time order."""
+    inside = [(t, s) for t, s in scores if seg['start'] + 0.1 <= t < seg['end']]
+    calm = [s for _, s in inside if s < CUT_SCORE]
+    if not inside or not calm:
+        return []
+    floor = max(BURST_MIN, 3 * statistics.median(calm))
+    out = []
+    for t, s in sorted(inside, key=lambda x: -x[1]):
+        if s < floor or len(out) >= n:
+            break
+        if all(abs(t - b['peak']) > 2 * BURST_PAD for b in out):
+            out.append({'peak': round(t, 2), 'start': round(max(seg['start'], t - BURST_PAD), 2),
+                        'end': round(min(seg['end'], t + BURST_PAD), 2), 'cut': s >= CUT_SCORE})
+    return sorted(out, key=lambda b: b['start'])
+
+
+def burst_sheets(ff, src, out_dir, i, scores, seg):
+    """Store the segment's fast moments and render burst_{i}_{j}.jpg at BURST_FPS."""
+    seg['bursts'] = find_bursts(scores, seg)
+    for j, b in enumerate(seg['bursts']):
+        segment_sheet(ff, src, out_dir / f'burst_{i}_{j}.jpg', b['start'], b['end'] - b['start'],
+                      fps=BURST_FPS, width=300, max_cols=6)
 
 
 def first_frame(ff, src, out_dir, i, t):
@@ -227,6 +258,7 @@ def analyze(ff, src, out_dir):
                    frame_t=round(min(seg['start'] + 0.04, seg['end'] - 0.05), 3),
                    notes='', prompt='', image_prompt='', warnings='', attempts=[], clean=None, use_clean=False)
         segment_sheet(ff, src, out_dir / f'sheet_{i}.jpg', seg['start'], seg['end'] - seg['start'])
+        burst_sheets(ff, src, out_dir, i, scores, seg)
         first_frame(ff, src, out_dir, i, seg['frame_t'])
         seg['text'] = read_text(out_dir, i)
         segments.append(seg)
@@ -294,7 +326,26 @@ def _audio_lines(audio, start, end):
     return '; '.join(parts) + '. Không dùng lại bài nhạc gốc; viết nhạc/tiếng cùng nhịp.'
 
 
-def cover_prompt(project, i, lang='vi', cast=None):
+def burst_lines(seg, cast):
+    """Prompt lines for the dense sheets; they are sent after the cast images so cast numbering stays put."""
+    first = max((n for c in cast or [] for n in c['images']), default=1) + 2
+    out = []
+    for j, b in enumerate(seg.get('bursts') or []):
+        a = b['start'] - seg['start']
+        out.append(f'- Ảnh {first + j}: bảng khung DÀY giây {a:.2f}–{b["end"] - seg["start"]:.2f} của đoạn, {BURST_FPS} khung/giây '
+                   f'(ô thứ k là giây {a:.2f} + k×{1 / BURST_FPS:.3f}), quanh '
+                   + ('một điểm cắt/chuyển cảnh' if b.get('cut') else 'một chuyển động nhanh')
+                   + f' ở giây {b["peak"] - seg["start"]:.2f}. Ảnh 1 chỉ có 1–2 ô cho khoảng này: đọc chuyển động ở đây từ ảnh này.')
+    return '\n'.join(out)
+
+
+MOTION_RULES = """- Đọc chuyển động: không suy ra từ một khung; so các khung liên tiếp để biết hướng. Theo dõi riêng bàn tay, cánh tay, vật thể, nền và máy quay; nói rõ vật nào gây ra chuyển động.
+- Phân biệt: vật xoay, vật dịch chuyển thẳng, máy quay di chuyển, nhòe do chuyển động, cắt ẩn, biến đổi thật, hiệu ứng chuyển cảnh.
+- Quanh mỗi điểm cắt hoặc chuyển động nhanh, xem 0.5 giây trước và sau. Không coi là một cú máy liền khi chưa kiểm tra nền và vật thể có liên tục không.
+- Mỗi hành động quan trọng ghi kèm bằng chứng (ô nào, giây nào) vào phần GHI CHÚ; chỗ nào không chắc thì ghi rõ là không chắc."""
+
+
+def cover_prompt(project, i, lang='vi', cast=None, motion=None):
     seg, info = project['segments'][i], project['info']
     n, L = len(project['segments']), round(seg['end'] - seg['start'], 2)
     cuts = [round(c - seg['start'], 2) for c in project['cuts'] if seg['start'] < c < seg['end']]
@@ -313,6 +364,7 @@ CHỈ trả lời bằng văn bản. KHÔNG tạo ảnh hay video.
 Ảnh đính kèm:
 - Ảnh 1: bảng khung hình của đoạn này, {SHEET_FPS} khung/giây, đọc trái→phải rồi trên→dưới; ô thứ k (đếm từ 0) là giây {k_text(seg)} của đoạn.
 - Ảnh 2: khung hình đầu đoạn phủ lưới đỏ, mỗi đường cách 10% chiều rộng/chiều cao; mép trái = 0%, mép trên = 0%.
+{burst_lines(seg, cast)}
 
 Số đo bằng máy (dùng đúng các số này, không tự ước lại):
 - Video gốc {info['width']}x{info['height']} ({ratio_text(info)}), {info['fps'] or '?'} fps. Muse xuất tối đa 720p/24fps: viết theo 24fps, không đòi 4K/60fps.
@@ -321,11 +373,13 @@ Số đo bằng máy (dùng đúng các số này, không tự ước lại):
 - Mức chuyển động đo được: {seg['motion']} ({'cao' if seg['motion'] > STRONG_MOTION else 'thấp'}).
 - Âm thanh: {_audio_lines(project.get('audio'), seg['start'], seg['end'])}
 - Chữ máy đọc được trên khung đầu (OCR): {_text_lines(seg.get('text'))}
+{('- Theo dõi chuyển động bằng máy (OpenCV + MediaPipe, tính từ đầu đoạn; toạ độ là % khung, trái/phải theo người xem):' + chr(10) + motion) if motion else ''}
 
 Yêu cầu của người dùng: {notes}
 {cast_block(cast)}{cont}
 Quy tắc viết:
 - Đọc toạ độ từ Ảnh 2 và ghi số % vào prompt; ghi rõ máy đứng yên hay di chuyển và chiều di chuyển.
+{MOTION_RULES}
 - Không dùng từ chung chung (cao cấp, tuyệt đẹp, điện ảnh, mượt mà, siêu thực 8K, đầy cảm xúc...). Thay bằng thông số máy quay và vật lý thực thi được: độ sâu trường ảnh, hướng và nhiệt độ màu ánh sáng, trọng tâm cơ thể, tốc độ thực 1x, hạt nhiễu điện thoại, nhòe chuyển động nhẹ.
 - Dòng thời gian liên tục từ 0.00 đến {L} giây, không chồng lấn.
 - Nếu khung đầu có watermark, sticker, chữ dính, viền đen, mắt nhắm hoặc nhòe: ghi vào phần GHI CHÚ và viết prompt ảnh sạch.
@@ -1068,21 +1122,51 @@ def install(g):
 
     track_lock = threading.Lock()  # ponytail: MediaPipe is CPU-heavy, one analysis at a time
 
+    def source_track(pid, i, ff):
+        """Tracking of the source segment, cached: the source never changes. Call with track_lock held."""
+        import motion_track as mt
+        p = load(pid)
+        seg = p['segments'][i]
+        cache = pdir(pid) / f'track_src_{i}.json'
+        src = json.loads(cache.read_text('utf-8')) if cache.is_file() else None
+        if not src or src.get('span') != [seg['start'], seg['end']] or 'hand_xy' not in src:
+            src = {**mt.track(ff, pdir(pid) / p['source'], seg['start'], round(seg['end'] - seg['start'], 3),
+                              Path(CFG.data_dir) / 'models'), 'span': [seg['start'], seg['end']]}
+            cache.write_text(json.dumps(src), encoding='utf-8')
+        return src
+
     def motion_of(pid, i, filename, ff):
         """Motion comparison of a take against its (cached) source segment."""
         import motion_track as mt
         with track_lock:
-            p = load(pid)
-            seg = p['segments'][i]
-            length = round(seg['end'] - seg['start'], 3)
-            models = Path(CFG.data_dir) / 'models'
-            # the source of a segment never changes: track it once
-            cache = pdir(pid) / f'track_src_{i}.json'
-            src = json.loads(cache.read_text('utf-8')) if cache.is_file() else None
-            if not src or src.get('span') != [seg['start'], seg['end']]:
-                src = {**mt.track(ff, pdir(pid) / p['source'], seg['start'], length, models), 'span': [seg['start'], seg['end']]}
-                cache.write_text(json.dumps(src), encoding='utf-8')
-            return mt.compare(src, mt.track(ff, Path(CFG.media_dir) / filename, 0, length, models))
+            seg = load(pid)['segments'][i]
+            src = source_track(pid, i, ff)
+            return mt.compare(src, mt.track(ff, Path(CFG.media_dir) / filename, 0, round(seg['end'] - seg['start'], 3),
+                                            Path(CFG.data_dir) / 'models'))
+
+    def prepare_reading(pid, i):
+        """Before Muse writes a prompt: dense sheets for fast moments (older projects lack them) and the
+        source motion timeline. Both are extra evidence; missing ffmpeg/MediaPipe just means less of it."""
+        import motion_track as mt
+        ff = ffmpeg_exe()
+        if not ff:
+            return None
+        p = load(pid)
+        seg = p['segments'][i]
+        if 'bursts' not in seg:  # ffmpeg runs outside the lock; only the stored list is written under it
+            burst_sheets(ff, pdir(pid) / p['source'], pdir(pid), i, scene_scores(ff, pdir(pid) / p['source']), seg)
+            with lock:
+                p = load(pid)
+                p['segments'][i]['bursts'] = seg['bursts']
+                save(p)
+        if not have_tracking():
+            return None
+        try:
+            with track_lock:
+                src = source_track(pid, i, ff)
+        except Exception:
+            return None
+        return mt.timeline(src, [(b['start'] - seg['start'], b['end'] - seg['start']) for b in seg['bursts']])
 
     def have_tracking():
         try:
@@ -1598,12 +1682,14 @@ def install(g):
         return await write_core(pid, i, req.lang)
 
     async def write_core(pid, i, lang):
+        seg_of(load(pid), i)
+        motion = await asyncio.to_thread(prepare_reading, pid, i)
         p = load(pid)
-        seg_of(p, i)
         d = pdir(pid)
         refs, lines = cast_refs(p)
-        ask = cover_prompt(p, i, lang, lines)
-        images = [data_url(d / f'sheet_{i}.jpg'), data_url(d / f'grid_{i}.jpg')] + [r for r, _ in refs]
+        ask = cover_prompt(p, i, lang, lines, motion)
+        images = ([data_url(d / f'sheet_{i}.jpg'), data_url(d / f'grid_{i}.jpg')] + [r for r, _ in refs]
+                  + [data_url(d / f'burst_{i}_{j}.jpg') for j in range(len(p['segments'][i].get('bursts') or []))])
         for retry in range(2):  # one more try when the prompt leaves out the chosen cast
             reply, note = await vision_chat(ask, images, p.get('brain', 'muse'))
             try:
@@ -1613,7 +1699,7 @@ def install(g):
             miss = sorted(set(missing_cast(parts['video'], lines) + (missing_cast(parts['image'], lines) if parts['image'] else [])))
             if not miss:
                 break
-            ask = (cover_prompt(p, i, lang, lines) + '\nLần trước prompt bỏ quên ' + ', '.join(miss)
+            ask = (cover_prompt(p, i, lang, lines, motion) + '\nLần trước prompt bỏ quên ' + ', '.join(miss)
                    + '. Viết lại: cả prompt video và prompt ảnh phải thay người/sản phẩm gốc bằng mục đã chọn và gọi đúng số ảnh.')
         if miss:
             note = join_note(note, 'Prompt chưa gọi tới mục đã chọn: ' + ', '.join(miss) + '. Bấm viết lại hoặc sửa tay.')

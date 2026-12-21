@@ -83,6 +83,8 @@ def test_analyze_real_video(tmp_path):
     for i in range(2):
         for f in (f'sheet_{i}.jpg', f'first_{i}.jpg', f'grid_{i}.jpg'):
             assert (tmp_path / f).stat().st_size > 1000
+        seg = res['segments'][i]
+        assert 'bursts' in seg and all((tmp_path / f'burst_{i}_{j}.jpg').is_file() for j in range(len(seg['bursts'])))
     p = {'info': res['info'], 'cuts': res['cuts'], 'audio': res['audio'], 'segments': res['segments']}
     text = vc.cover_prompt(p, 1, 'en')
     assert 'giây 6.00–12.00' in text and '120' in text and 'tiếng Anh' in text and '===VIDEO===' in text
@@ -857,3 +859,40 @@ def test_write_retries_once_when_prompt_ignores_the_cast(tmp_path):
 
     seg = c.post(f'/admin/cover/{pid}/segments/0/write', json={}).json()['segments'][0]  # ignores it twice
     assert len(calls['chat']) == 4 and seg['warnings'].startswith('Prompt chưa gọi tới mục đã chọn: Lan.')
+
+
+def test_find_bursts_catches_fast_move_and_hidden_cut():
+    seg = {'start': 0.0, 'end': 8.0}
+    scores = [(k / 30, 0.005) for k in range(240)]
+    for k in range(147, 156):          # 4.90–5.17s: the 0.47s wheel turn, blurred
+        scores[k] = (k / 30, 0.1)
+    scores[152] = (152 / 30, 0.5)      # hidden cut at 5.07s
+    scores[30] = (1.0, 0.08)           # a second, weaker fast moment
+    b = vc.find_bursts(scores, seg)
+    assert [x['peak'] for x in b] == [1.0, 5.07] and b[1]['cut'] and not b[0]['cut']
+    assert (b[1]['start'], b[1]['end']) == (4.57, 5.57)
+    assert vc.find_bursts([(k / 30, 0.005) for k in range(240)], seg) == []  # nothing fast: no extra image
+    assert len(vc.find_bursts(scores, seg, n=1)) == 1
+
+
+def test_burst_lines_number_after_cast_images():
+    seg = {'start': 2.0, 'end': 9.0, 'bursts': [{'peak': 7.07, 'start': 6.57, 'end': 7.57, 'cut': True}]}
+    assert 'Ảnh 3: bảng khung DÀY giây 4.57–5.57' in vc.burst_lines(seg, None)
+    cast = [{'images': [2, 3]}, {'images': []}]
+    text = vc.burst_lines(seg, cast)
+    assert text.startswith('- Ảnh 5:') and 'điểm cắt' in text and 'giây 5.07' in text
+    assert vc.burst_lines({'start': 0, 'end': 5}, cast) == ''
+
+
+def test_motion_timeline_text():
+    import motion_track as mt
+    n = 16
+    src = {'fps': 8, 'flow': [0.01] * n, 'pan': [[0.0, 0.0]] * 8 + [[0.1, 0.0]] * 8, 'hands': [2] * n, 'faces': [0] * n,
+           'hand_xy': [[[0.3, 0.7], [0.6 + 0.02 * k, 0.7]] for k in range(n)]}
+    text = mt.timeline(src, [(1.0, 1.5)])
+    lines = text.splitlines()
+    assert lines[0].startswith('0.00–0.50s') and 'hình nền đứng yên' in lines[0] and '2 tay' in lines[0]
+    assert 'cả khung trôi sang phải' in lines[2]
+    assert lines[-1].startswith('Chi tiết 1.00–1.50s') and lines[-1].count('|') == 3 and 'x 76% y 70%' in lines[-1]
+    del src['hand_xy']  # cache from before hand positions were tracked
+    assert 'không thấy tay' in mt.timeline(src, [(0, 0.25)])

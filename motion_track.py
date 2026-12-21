@@ -102,7 +102,7 @@ def track(ff, path, start, length, model_dir):
         base_options=BaseOptions(model_asset_path=str(m['hand'])), running_mode=video, num_hands=2))
     faces = v.FaceDetector.create_from_options(v.FaceDetectorOptions(
         base_options=BaseOptions(model_asset_path=str(m['face'])), running_mode=video))
-    out = {'fps': FPS, 'flow': [], 'pan': [], 'pose': [], 'faces': [], 'hands': []}
+    out = {'fps': FPS, 'flow': [], 'pan': [], 'pose': [], 'faces': [], 'hands': [], 'hand_xy': []}
     prev = None
     try:
         for k, rgb in enumerate(frames(ff, path, start, length)):
@@ -111,7 +111,11 @@ def track(ff, path, start, length, model_dir):
             p = pose.detect_for_video(img, ts).pose_landmarks
             out['pose'].append([[round(p[0][j].x, 4), round(p[0][j].y, 4), round(p[0][j].visibility or 0, 2)]
                                 for j in JOINTS] if p else None)
-            out['hands'].append(len(hands.detect_for_video(img, ts).hand_landmarks))
+            hs = hands.detect_for_video(img, ts).hand_landmarks
+            out['hands'].append(len(hs))
+            # hand centres, left to right as the viewer sees them: the trajectory Muse cannot read at 2 frames/s
+            out['hand_xy'].append(sorted([round(sum(q.x for q in h) / len(h), 3), round(sum(q.y for q in h) / len(h), 3)]
+                                         for h in hs))
             out['faces'].append(len(faces.detect_for_video(img, ts).detections))
             small = cv2.cvtColor(cv2.resize(rgb, (FLOW_WIDTH, int(rgb.shape[0] * FLOW_WIDTH / rgb.shape[1]))),
                                  cv2.COLOR_RGB2GRAY)
@@ -264,3 +268,35 @@ def compare(src, take):
         'series': {'t': t, 'source_flow': src['flow'][:n], 'take_flow': take['flow'][:n], 'pose': shape},
         'issues': issues, 'ok': not issues,
     }
+
+
+def _pan_text(pans):
+    dx = sum(p[0] for p in pans) / len(pans)
+    dy = sum(p[1] for p in pans) / len(pans)
+    if math.hypot(dx, dy) < CAMERA_MOVE:
+        return 'hình nền đứng yên'
+    side = ('sang phải' if dx > 0 else 'sang trái') if abs(dx) >= abs(dy) else ('xuống' if dy > 0 else 'lên')
+    return f'cả khung trôi {side} {math.hypot(dx, dy):.2f} khung/giây'
+
+
+def _hands_text(xy):
+    return ', '.join(f'x {x * 100:.0f}% y {y * 100:.0f}%' for x, y in xy) or 'không thấy tay'
+
+
+def timeline(src, windows=(), step=0.5):
+    """Source tracking as prompt lines: one per `step` seconds, plus every sample (1/FPS s) inside the
+    given (start, end) windows so a fast move shows its hand path. Times from the start of the series."""
+    fps, n = src['fps'], len(src['flow'])
+    xy = src.get('hand_xy') or [[] for _ in range(n)]
+    lines = []
+    per = max(1, round(step * fps))
+    for a in range(0, n, per):
+        b = min(n, a + per)
+        lines.append(f'{a / fps:.2f}–{b / fps:.2f}s: chuyển động {sum(src["flow"][a:b]) / (b - a):.3f}; '
+                     f'{_pan_text(src["pan"][a:b])}; {max(src["hands"][a:b])} tay; {max(src["faces"][a:b])} mặt')
+    for w0, w1 in windows:
+        ks = [k for k in range(n) if w0 <= k / fps < w1]
+        if ks:
+            lines.append(f'Chi tiết {w0:.2f}–{w1:.2f}s (mỗi {1 / fps:.3f}s): '
+                         + ' | '.join(f'{k / fps:.2f}s {_hands_text(xy[k])}, chuyển động {src["flow"][k]:.3f}' for k in ks))
+    return '\n'.join(lines)
