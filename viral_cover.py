@@ -410,6 +410,43 @@ Trả lời đúng 3 phần với các dòng phân cách sau, không thêm gì k
 (ghi chú ngắn tiếng Việt: những gì phát hiện ở khung đầu, rủi ro với Muse như gương lớn, túi nhỏ khi nhảy, thoại dài)"""
 
 
+def hook_prompt(project, n=5, lang='vi', cast=None, note=''):
+    """Ask for short on-screen hooks for the first seconds of the cover (shown as a title on top)."""
+    segs = project['segments']
+    what = (segs[0].get('prompt') or '')[:1500] or 'chưa có prompt; tự đọc từ ảnh'
+    items = '; '.join(f"{x['noun']} {x['name']}" + (f" ({x['look']})" if x.get('look') else '') for x in cast or []) or 'không chọn'
+    return f"""Bạn viết hook chữ trên màn hình cho video ngắn TikTok/Reels/Shorts. Hook hiện ở phía trên trong 2–3 giây đầu để người xem dừng lướt.
+CHỈ trả lời bằng văn bản. KHÔNG tạo ảnh hay video.
+
+Ảnh 1: bảng khung hình đoạn mở đầu (đọc trái→phải, trên→dưới).
+Video dài {project['info']['duration']:.1f} giây, {len(segs)} đoạn. Nhân vật/sản phẩm đã chọn: {items}.
+Nội dung đoạn mở đầu: {what}
+Chữ đang có trên video gốc (OCR): {_text_lines(segs[0].get('text'))}
+Yêu cầu thêm của người dùng: {note.strip() or 'không có'}
+
+Quy tắc:
+- Viết {n} hook khác hẳn nhau về góc: tò mò, phản trực giác, nỗi đau, kết quả/con số, cảnh báo, câu hỏi.
+- Mỗi hook tối đa 12 từ, đọc xong trong 2 giây, bằng {LANG.get(lang, 'tiếng Việt')}, khớp đúng điều video cho thấy.
+- Không hứa sai sự thật, không công dụng y tế, không tên thương hiệu người khác, không hashtag, không emoji, không ngoặc kép.
+
+Trả lời đúng định dạng, mỗi dòng một hook, không đánh số:
+===HOOKS===
+(hook 1)
+(hook 2)"""
+
+
+def parse_hooks(text, n=10):
+    body = text.split('===HOOKS===', 1)[-1]
+    out = []
+    for line in body.splitlines():
+        h = re.sub(r'^\s*(?:[-*•]|\d+[.)])\s*', '', line).strip().strip('"“”\'').strip()
+        if h and not h.startswith('===') and len(h) <= 150 and h not in out:
+            out.append(h)
+    if not out:
+        raise ValueError('Không đọc được hook trong câu trả lời')
+    return out[:n]
+
+
 STALE_MSG = ('Đoạn {n}: prompt được viết trước khi đổi nhân vật/sản phẩm nên vẫn mô tả người/sản phẩm cũ. '
              'Bấm "Viết prompt cho tất cả đoạn" rồi tạo lại.')
 
@@ -993,6 +1030,23 @@ def install(g):
         indexes: list[int] | None = None
         account_id: str | None = Field(default=None, max_length=100)
         lang: str = Field(default='vi', pattern='^(vi|en)$')
+
+    class HookSuggestRequest(BaseModel):
+        count: int = Field(default=5, ge=1, le=10)
+        lang: str | None = Field(default=None, pattern='^(vi|en)$')  # default: the project's
+        note: str = Field(default='', max_length=500)
+
+    @app.post('/admin/cover/{pid}/hooks/suggest')
+    async def suggest_hooks(pid: str, req: HookSuggestRequest, _=Depends(member)):
+        """Hook ideas from the project's brain; nothing is saved, the UI appends them to the hook box."""
+        p = load(pid)
+        lines = cast_refs(p, data=False)[1]
+        reply, note = await vision_chat(hook_prompt(p, req.count, req.lang or p.get('lang', 'vi'), lines, req.note),
+                                        [data_url(pdir(pid) / 'sheet_0.jpg')], p.get('brain', 'muse'))
+        try:
+            return {'hooks': parse_hooks(reply, req.count), 'note': note}
+        except ValueError as exc:
+            raise HTTPException(502, str(exc))
 
     class CastRequest(BaseModel):
         characters: list[str] = Field(default=[], max_length=3)

@@ -962,3 +962,25 @@ def test_assemble_hook_variants(tmp_path):
     for n in names:
         info = vc.probe_info(FF, tmp_path / 'media' / n)
         assert abs(info['duration'] - 12) < 0.3
+
+
+def test_parse_hooks_strips_numbering_quotes_and_dupes():
+    text = 'ok nhé\n===HOOKS===\n1. "Đừng mua cái này"\n- Mẹo 3 giây\n\n2) Đừng mua cái này\n' + 'x' * 151
+    assert vc.parse_hooks(text) == ['Đừng mua cái này', 'Mẹo 3 giây']
+    assert vc.parse_hooks('a\nb\nc', n=2) == ['a', 'b']
+    with pytest.raises(ValueError):
+        vc.parse_hooks('===HOOKS===\n\n')
+
+
+@needs_ff
+def test_suggest_hooks_api(tmp_path):
+    c, calls = make_client(tmp_path, '===HOOKS===\nHook một\nHook hai')
+    src = tmp_path / 'in.mp4'
+    make_source(src)
+    pid = c.post('/admin/cover', files={'file': ('in.mp4', src.read_bytes(), 'video/mp4')}).json()['id']
+    r = c.post(f'/admin/cover/{pid}/hooks/suggest', json={'count': 2, 'note': 'bán son'})
+    assert r.status_code == 200, r.text
+    assert r.json() == {'hooks': ['Hook một', 'Hook hai'], 'note': ''}
+    prompt, images = calls['chat'][-1]
+    assert 'Viết 2 hook' in prompt and 'bán son' in prompt and len(images) == 1
+    assert c.post(f'/admin/cover/{pid}/hooks/suggest', json={'count': 11}).status_code == 422

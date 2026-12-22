@@ -1,7 +1,8 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { api } from "@/lib/api";
+import { toast } from "sonner";
+import { api, ApiError } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -36,6 +37,22 @@ export function FinishPanel({ pid, duration, hasAudio, portrait, finish, voice, 
   const [hooks, setHooks] = useState((finish?.hooks ?? []).join("\n"));
   const [hookLen, setHookLen] = useState(finish?.hook_len ?? 2.5);
   const hookList = hooks.split("\n").map((h) => h.trim()).filter(Boolean);
+  const [hookNote, setHookNote] = useState("");
+  const [suggesting, setSuggesting] = useState(false);
+  // Suggestions are appended (not saved) so the user can keep, edit or delete each line before exporting.
+  const suggest = async () => {
+    setSuggesting(true);
+    try {
+      const r = await api.post<{ hooks: string[]; note: string }>(`/admin/cover/${pid}/hooks/suggest`,
+        { count: Math.max(1, Math.min(5, 10 - hookList.length)), note: hookNote });
+      setHooks([...hookList, ...r.hooks.filter((h) => !hookList.includes(h))].slice(0, 10).join("\n"));
+      toast.success(`Đã thêm ${r.hooks.length} hook gợi ý` + (r.note ? `. ${r.note}` : ""));
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : "Lỗi không rõ");
+    } finally {
+      setSuggesting(false);
+    }
+  };
   const fileRef = useRef<HTMLInputElement>(null);
   const big = portrait ? "1080×1920" : "1920×1080";
   const small = portrait ? "720×1280" : "1280×720";
@@ -167,6 +184,13 @@ export function FinishPanel({ pid, duration, hasAudio, portrait, finish, voice, 
 
       <div className="space-y-2">
         <div className="font-medium">Biến thể hook</div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Input className="h-8 w-80" maxLength={500} value={hookNote} onChange={(e) => setHookNote(e.target.value)}
+            placeholder="Gợi ý cho AI (tuỳ chọn): sản phẩm, khách hàng, giọng văn…" />
+          <Button size="sm" variant="outline" disabled={suggesting || hookList.length >= 10} onClick={suggest}>
+            {suggesting ? "Đang nghĩ hook…" : "AI gợi ý hook"}
+          </Button>
+        </div>
         <Textarea rows={4} value={hooks} onChange={(e) => setHooks(e.target.value)}
           placeholder={"Mỗi dòng một hook, tối đa 10. Ví dụ:\nĐừng mua cái này nếu chưa xem\nMẹo 3 giây ai cũng nên biết"} />
         <label className="flex items-center gap-2 text-xs text-muted-foreground">Hiện ở trên trong
