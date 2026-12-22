@@ -2,7 +2,7 @@
 # same process (no separate Nginx container — this box runs everything
 # behind Coolify's own Traefik, one container per Coolify "Application").
 
-FROM node:20-slim AS frontend
+FROM node:22-slim AS frontend
 WORKDIR /src
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
