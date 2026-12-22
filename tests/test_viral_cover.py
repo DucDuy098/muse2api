@@ -232,6 +232,31 @@ def test_look_sends_one_timestamped_sheet(tmp_path):
     assert prompt == 'Ô nào?' and len(images) == 1 and (tmp_path / 'cover' / pid / r['sheet']).stat().st_size > 10000
 
 
+def test_parse_relook_windows():
+    got = vc.parse_relook('===XEM===\n4,5 - 5.5: tay\n1-9: cả đoạn\n5.0-5.2: trùng', 6)
+    assert got == [(4.5, 5.5), (2.5, 4.5)]  # 1–6 clamped to the segment, then its middle 2s; 5.0–5.2 overlaps
+    assert vc.parse_relook('===VIDEO===\nprompt\n===XEM===\n1-2', 6) == []  # it wrote the prompt anyway
+    assert vc.parse_relook('===VIDEO===\nprompt', 6) == []
+
+
+@needs_ff
+def test_write_relook_round_sends_dense_sheets(tmp_path):
+    def reply(prompt):
+        if 'Bảng xem lại bạn đã xin' in prompt:
+            return '===VIDEO===\nprompt B\n===IMAGE===\n\n===NOTES===\nô 0.75: tay ra khỏi khung'
+        return '===XEM===\n0.5-1.5: tay đi đâu'
+    c, calls = make_client(tmp_path, reply)
+    src = tmp_path / 'in.mp4'
+    make_source(src)
+    pid = c.post('/admin/cover', files={'file': ('in.mp4', src.read_bytes(), 'video/mp4')}).json()['id']
+    seg = c.post(f'/admin/cover/{pid}/segments/0/write', json={}).json()['segments'][0]
+    assert seg['prompt'] == 'prompt B' and seg['relook'] == [{'start': 0.5, 'end': 1.5}]
+    assert 'Muse xin xem lại giây 0.50–1.50 ở 24 khung/giây' in seg['warnings']
+    (p1, im1), (p2, im2) = calls['chat'][-2:]
+    assert '===XEM===' in p1 and len(im2) == len(im1) + 1 and f'Ảnh {len(im2)}: giây 0.50–1.50' in p2
+    assert (tmp_path / 'cover' / pid / 'relook_0_0.jpg').stat().st_size > 10000
+
+
 def test_separation_stft_round_trip():
     import source_tools as st
     rng = np.random.default_rng(0)

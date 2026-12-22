@@ -198,13 +198,53 @@ def segment_sheet(ff, src, out, start, length, fps=SHEET_FPS, width=240, max_col
 LOOK_MAX_TILES = 48  # one look sheet; at 30 khung/giây that is 1.6s
 
 
-def look_sheet(ff, src, out, start, length, fps, width=240, cols=8):
-    """Dense sheet with each tile's time in the source (seconds) printed top-left, for asking about exact frames."""
+def look_sheet(ff, src, out, start, length, fps, width=240, cols=8, label=None):
+    """Dense sheet with each tile's time printed top-left (source seconds, or `label` + offset into the sheet),
+    for asking about exact frames."""
     n = max(1, math.ceil(length * fps))
     cols = min(cols, n)
-    stamp = f"drawtext=text='%{{pts\:flt\:{start:.3f}}}':x=6:y=6:fontsize=20:fontcolor=yellow:box=1:boxcolor=black@0.6"
+    stamp = f"drawtext=text='%{{pts\:flt\:{start if label is None else label:.3f}}}':x=6:y=6:fontsize=20:fontcolor=yellow:box=1:boxcolor=black@0.6"
     run(ff, ['-ss', f'{start:.3f}', '-t', f'{length:.3f}', '-i', str(src), '-vf',
              f'fps={fps},scale={width}:-2,{stamp},tile={cols}x{math.ceil(n / cols)}', '-frames:v', '1', '-q:v', '3', '-y', str(out)])
+
+
+# Re-look: Muse may ask for up to RELOOK_MAX windows at RELOOK_FPS before it writes. Measured on the live
+# server (hands-to-camera clip, one try per rate): 24/s still found the frames without hands, 30/s did not.
+RELOOK_FPS = 24
+RELOOK_MAX = 2
+RELOOK_LEN = 2.0  # seconds per window: 48 tiles at 24/s
+RELOOK_ASK = """
+
+XEM LẠI (tuỳ chọn, chỉ một lần): nếu có khoảng nào bạn chưa chắc chuyển động (tay đi đâu, vật xoay hay máy quay lia, có cắt ẩn không), đừng viết prompt vội. Khi đó CHỈ trả lời phần sau, không thêm gì khác:
+===XEM===
+(tối đa {n} dòng, mỗi dòng một khoảng giây tính từ đầu đoạn, dài tối đa {L:g} giây, dạng 4.50-5.50: lý do ngắn)
+Máy sẽ gửi bảng {fps} khung/giây của các khoảng đó, mỗi ô in sẵn số giây, rồi bạn mới viết. Nếu đã chắc thì viết luôn 3 phần như trên."""
+
+
+def parse_relook(reply, length):
+    """[(start, end)] seconds into the segment that Muse asked to see densely; [] when it wrote the prompt."""
+    m = re.search(r'^\s*=+\s*XEM\s*=+\s*$(.*)', reply or '', re.M | re.S)
+    if not m or re.search(r'^\s*=+\s*VIDEO\s*=+\s*$', reply, re.M):
+        return []
+    out = []
+    for a, b in re.findall(r'(\d+(?:[.,]\d+)?)\s*(?:-|–|—|đến)\s*(\d+(?:[.,]\d+)?)', m.group(1)):
+        a, b = sorted((float(a.replace(',', '.')), float(b.replace(',', '.'))))
+        a, b = max(0.0, a), min(length, b)
+        if b - a > RELOOK_LEN:  # keep the middle: that is where Muse pointed
+            mid = (a + b) / 2
+            a, b = mid - RELOOK_LEN / 2, mid + RELOOK_LEN / 2
+        if b - a >= 0.2 and all(b <= x or a >= y for x, y in out):
+            out.append((round(a, 2), round(b, 2)))
+        if len(out) == RELOOK_MAX:
+            break
+    return out
+
+
+def relook_lines(wins, first):
+    return ('\n\nBảng xem lại bạn đã xin (mỗi ô in số giây tính từ đầu đoạn):\n'
+            + '\n'.join(f'- Ảnh {first + j}: giây {a:.2f}–{b:.2f} của đoạn, {RELOOK_FPS} khung/giây.' for j, (a, b) in enumerate(wins))
+            + '\nGiờ viết đủ 3 phần ===VIDEO===, ===IMAGE===, ===NOTES===; không xin xem lại nữa. '
+              'Ghi vào GHI CHÚ những gì các bảng này cho thấy (ô nào, giây nào).')
 
 
 def find_bursts(scores, seg, n=MAX_BURSTS):
@@ -1879,12 +1919,27 @@ def install(g):
                 images.append('data:video/mp4;base64,' + base64.b64encode(clip.read_bytes()).decode())
                 extra = VIDEO_NOTE.format(L=round(seg['end'] - seg['start'], 2))
         ask = cover_prompt(p, i, lang, lines, motion) + extra
+        seg = p['segments'][i]
+        L = round(seg['end'] - seg['start'], 2)
+        first, wins, looked = None, [], ''
+        if p.get('brain', 'muse') == 'muse':  # ChatGPT with the clip cuts its own frames
+            first = await vision_chat(ask + RELOOK_ASK.format(n=RELOOK_MAX, L=RELOOK_LEN, fps=RELOOK_FPS), images)
+            wins = parse_relook(first[0], L)
+        if wins:
+            nth = len(images) + 1
+            for j, (a, b) in enumerate(wins):
+                out = d / f'relook_{i}_{j}.jpg'
+                await asyncio.to_thread(look_sheet, need_ff(), d / p['source'], out, seg['start'] + a, b - a, RELOOK_FPS, label=a)
+                images = images + [data_url(out)]  # new list: the first ask keeps what it sent
+            ask += relook_lines(wins, nth)
+            looked = 'Muse xin xem lại ' + ', '.join(f'giây {a:.2f}–{b:.2f}' for a, b in wins) + f' ở {RELOOK_FPS} khung/giây.'
+            first = None
         # Muse gets one more try when the prompt leaves out the chosen cast. ChatGPT is asked once: a resend
         # re-uploads every image (and the clip) into a new chat, minutes for a fix the user can ask for.
         tries = 1 if p.get('brain') == 'chatgpt' else 2
         resent = ''
         for retry in range(tries):
-            reply, note = await vision_chat(ask, images, p.get('brain', 'muse'))
+            reply, note = first if retry == 0 and first else await vision_chat(ask, images, p.get('brain', 'muse'))
             try:
                 parts = parse_sections(reply)
             except ValueError as exc:
@@ -1893,15 +1948,16 @@ def install(g):
             if not miss or retry == tries - 1:
                 break
             resent = f'Đã gửi lại lần 2 vì bản đầu quên {", ".join(miss)}.'
-            ask = (cover_prompt(p, i, lang, lines, motion) + extra + '\nLần trước prompt bỏ quên ' + ', '.join(miss)
+            ask = (cover_prompt(p, i, lang, lines, motion) + extra + (relook_lines(wins, nth) if wins else '')
+                   + '\nLần trước prompt bỏ quên ' + ', '.join(miss)
                    + '. Viết lại: cả prompt video và prompt ảnh phải thay người/sản phẩm gốc bằng mục đã chọn và gọi đúng số ảnh.')
-        note = join_note(resent, note)
+        note = join_note(looked, join_note(resent, note))
         if miss:
             note = join_note(note, 'Prompt chưa gọi tới mục đã chọn: ' + ', '.join(miss) + '. Bấm viết lại hoặc sửa tay.')
         with lock:
             p = load(pid)
             seg_of(p, i).update(prompt=parts['video'], image_prompt=parts['image'], warnings=join_note(note, parts['notes']),
-                                cast_stale=False)
+                                cast_stale=False, relook=[{'start': a, 'end': b} for a, b in wins])
             save(p)
         return view(p)
 

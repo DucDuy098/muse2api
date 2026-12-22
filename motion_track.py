@@ -298,5 +298,6 @@ def timeline(src, windows=(), step=0.5):
         ks = [k for k in range(n) if w0 <= k / fps < w1]
         if ks:
             lines.append(f'Chi tiết {w0:.2f}–{w1:.2f}s (mỗi {1 / fps:.3f}s): '
-                         + ' | '.join(f'{k / fps:.2f}s {_hands_text(xy[k])}, chuyển động {src["flow"][k]:.3f}' for k in ks))
+                         + ' | '.join(f'{k / fps:.2f}s {_hands_text(xy[k])}, chuyển động {src["flow"][k]:.3f}, {_pan_text(src["pan"][k:k + 1])}'
+                                      for k in ks))
     return '\n'.join(lines)
