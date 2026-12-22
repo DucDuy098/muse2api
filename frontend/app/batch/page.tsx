@@ -106,6 +106,14 @@ export default function BatchPage() {
     return `${done}/${b.items.length} xong${failed ? `, ${failed} lỗi` : ""}`;
   }
 
+  const isActive = (b: Batch) => b.items.some((i) => ["queued", "submitting", "running"].includes(i.status));
+
+  function statusLabel(b: Batch) {
+    if (isActive(b)) return b.paused ? `Tạm dừng — ${b.pause_reason}` : "Đang chạy";
+    if (b.items.every((i) => i.status === "completed")) return "Hoàn thành";
+    return b.items.some((i) => i.status === "failed" || i.status === "interrupted") ? "Kết thúc, có lỗi" : "Đã dừng";
+  }
+
   return (
     <div className="space-y-6">
       <h1 className="text-xl font-semibold">Excel / TXT — Tạo hàng loạt</h1>
@@ -194,15 +202,15 @@ export default function BatchPage() {
                   <TableCell><Badge variant="outline">{b.kind}</Badge></TableCell>
                   <TableCell className="text-sm">{b.account_label}</TableCell>
                   <TableCell className="text-sm">{summarize(b)}</TableCell>
-                  <TableCell className="text-sm">{b.paused ? `Tạm dừng — ${b.pause_reason}` : "Đang chạy"}</TableCell>
+                  <TableCell className="text-sm">{statusLabel(b)}</TableCell>
                   <TableCell className="text-right space-x-1">
-                    {b.paused ? (
+                    {isActive(b) && (b.paused ? (
                       <Button size="sm" variant="outline" onClick={() => control(b.id, "resume")}>Tiếp tục</Button>
                     ) : (
                       <Button size="sm" variant="outline" onClick={() => control(b.id, "pause")}>Tạm dừng</Button>
-                    )}
+                    ))}
                     <Button size="sm" variant="outline" onClick={() => control(b.id, "retry-failed")}>Tạo lại lỗi</Button>
-                    <Button size="sm" variant="destructive" onClick={() => control(b.id, "stop")}>Dừng</Button>
+                    {isActive(b) && <Button size="sm" variant="destructive" onClick={() => control(b.id, "stop")}>Dừng</Button>}
                   </TableCell>
                 </TableRow>
               ))

@@ -13,10 +13,10 @@ VIDEO_EXTS = ('.mp4', '.webm', '.mov')
 CROSSFADE = 0.5
 MAX_SCENES = 100
 MAX_TRIM = 5
-NORMALIZE_V = ('scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,'
+NORMALIZE_V = ('scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,'
                'setsar=1,fps=24,format=yuv420p,setpts=PTS-STARTPTS')
 NORMALIZE_A = 'aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS'
-SUB_STYLE = "FontName=Arial,FontSize=22,Outline=2"
+SUB_STYLE = "FontName=Arial,FontSize={size},Outline=2"
 
 
 def scene_lengths(scenes):
@@ -112,6 +112,10 @@ def merge(ff, media_dir, scenes, crossfade, subtitle_mode, srt_text, on_progress
     for s in scenes:
         s['duration'], has_audio = probe(ff, os.path.join(media_dir, s['name']))
         audio.append(has_audio)
+    from viral_cover import probe_info
+    first = probe_info(ff, os.path.join(media_dir, scenes[0]['name']))
+    vertical = first['height'] > first['width']  # the first scene decides; other shapes are padded to fit
+    normalize_v = NORMALIZE_V.format(w=720 if vertical else 1280, h=1280 if vertical else 720)
     cf = CROSSFADE if crossfade and len(scenes) > 1 else 0.0
     lengths = scene_lengths(scenes)
     for s in scenes:
@@ -123,7 +127,7 @@ def merge(ff, media_dir, scenes, crossfade, subtitle_mode, srt_text, on_progress
     args, filters, idx = [ff, '-hide_banner', '-y', '-nostats', '-progress', 'pipe:1'], [], 0
     for i, (s, length) in enumerate(zip(scenes, lengths)):
         args += ['-ss', f'{s["trim_start"]:.3f}', '-t', f'{length:.3f}', '-i', os.path.join(media_dir, s['name'])]
-        filters.append(f'[{idx}:v]{NORMALIZE_V}[v{i}]')
+        filters.append(f'[{idx}:v]{normalize_v}[v{i}]')
         if audio[i]:
             filters.append(f'[{idx}:a]{NORMALIZE_A}[a{i}]')
             idx += 1
@@ -145,7 +149,9 @@ def merge(ff, media_dir, scenes, crossfade, subtitle_mode, srt_text, on_progress
         v, a = 'vc', 'ac'
     if use_subs and subtitle_mode == 'burn':
         # ponytail: relative srt path via cwd, avoids escaping Windows "C:\" inside the filter graph
-        filters.append(f"[{v}]subtitles=subs.srt:force_style='{SUB_STYLE}'[vo]")
+        # libass scales FontSize by frame height, so 12 on 1280 looks like 22 on 720
+        style = SUB_STYLE.format(size=12 if vertical else 22)
+        filters.append(f"[{v}]subtitles=subs.srt:force_style='{style}'[vo]")
         v = 'vo'
     args += ['-filter_complex', ';'.join(filters), '-map', f'[{v}]', '-map', f'[{a}]']
     if use_subs and subtitle_mode == 'soft':

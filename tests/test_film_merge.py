@@ -123,3 +123,15 @@ def test_merge_failure_leaves_no_file(tmp_path, clips):
     with pytest.raises(RuntimeError):
         run(tmp_path, ['c1.mp4', 'bad.mp4'])
     assert not list(tmp_path.glob('phim_*'))
+
+
+@needs_ff
+def test_merge_keeps_vertical_frame(tmp_path, clips):
+    from viral_cover import probe_info
+    for n in ('v1.mp4', 'v2.mp4'):
+        subprocess.run([FF, '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=red:s=720x1280:r=24', '-t', '2',
+                        '-pix_fmt', 'yuv420p', str(tmp_path / n)], check=True)
+    size = lambda names, **k: [probe_info(FF, tmp_path / run(tmp_path, names, **k))[x] for x in ('width', 'height')]
+    assert size(['v1.mp4', 'v2.mp4'], crossfade=True, mode='burn', text='Ủa… ngày đầu mà?') == [720, 1280]
+    assert size(['v1.mp4', 'c1.mp4']) == [720, 1280]  # mixed: the first scene decides
+    assert size(['c1.mp4', 'v1.mp4']) == [1280, 720]
