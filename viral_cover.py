@@ -435,6 +435,46 @@ Trả lời đúng định dạng, mỗi dòng một hook, không đánh số:
 (hook 2)"""
 
 
+PLATFORMS = {'tiktok': 'TikTok', 'facebook': 'Facebook Reels', 'shopee': 'Shopee Video', 'youtube': 'YouTube Shorts'}
+DISCLOSURE = 'Link tiếp thị liên kết: mình nhận hoa hồng khi bạn mua qua link này.'
+
+
+def compose_caption(post, hook=''):
+    """Text to paste when posting: hook, caption, where to buy, affiliate disclosure, hashtags.
+    TikTok captions do not make links clickable, so there the buyer is sent to the product tag instead."""
+    if not post:
+        return ''
+    link = (post.get('link') or '').strip()
+    where = ('Sản phẩm ở giỏ hàng trong video' if link else '') if post.get('platform') == 'tiktok' else link
+    tags = ' '.join('#' + t.lstrip('#') for t in re.split(r'[\s,]+', post.get('hashtags') or '') if t.strip('#'))
+    parts = [hook.strip(), (post.get('caption') or '').strip(), where, DISCLOSURE if link else '', tags]
+    return '\n\n'.join(x for x in parts if x) if any(parts[1:]) else ''
+
+
+def caption_prompt(project, platform='tiktok', lang='vi', cast=None, note=''):
+    seg = project['segments'][0]
+    items = '; '.join(f"{x['noun']} {x['name']}" + (f" ({x['look']})" if x.get('look') else '') for x in cast or []) or 'không chọn'
+    return f"""Bạn viết caption đăng bài cho video ngắn trên {PLATFORMS.get(platform, platform)} để bán hàng tiếp thị liên kết.
+CHỈ trả lời bằng văn bản. KHÔNG tạo ảnh hay video.
+
+Ảnh 1: bảng khung hình đoạn mở đầu (đọc trái→phải, trên→dưới).
+Nhân vật/sản phẩm đã chọn: {items}.
+Nội dung đoạn mở đầu: {(seg.get('prompt') or '')[:1500] or 'chưa có prompt; tự đọc từ ảnh'}
+Yêu cầu thêm của người dùng: {note.strip() or 'không có'}
+
+Quy tắc:
+- Caption 1–3 câu ngắn bằng {LANG.get(lang, 'tiếng Việt')}, tối đa 300 ký tự, nói lợi ích cụ thể video cho thấy và một lời kêu gọi mua nhẹ nhàng.
+- Không chèn link, không ghi "link ở bio" (hệ thống tự thêm chỗ mua và dòng công khai tiếp thị liên kết).
+- Không hứa sai sự thật, không công dụng y tế, không so sánh hạ thấp thương hiệu khác, không emoji.
+- 3–5 hashtag liên quan, phổ biến trên {PLATFORMS.get(platform, platform)}, viết liền không dấu.
+
+Trả lời đúng 2 phần với các dòng phân cách sau, không thêm gì khác:
+===CAPTION===
+(caption)
+===HASHTAGS===
+(các hashtag cách nhau bằng dấu cách)"""
+
+
 def parse_hooks(text, n=10):
     body = text.split('===HOOKS===', 1)[-1]
     out = []
@@ -1048,6 +1088,24 @@ def install(g):
         except ValueError as exc:
             raise HTTPException(502, str(exc))
 
+    class CaptionSuggestRequest(BaseModel):
+        platform: str = Field(default='tiktok', pattern='^(tiktok|facebook|shopee|youtube)$')
+        lang: str | None = Field(default=None, pattern='^(vi|en)$')
+        note: str = Field(default='', max_length=500)
+
+    @app.post('/admin/cover/{pid}/caption/suggest')
+    async def suggest_caption(pid: str, req: CaptionSuggestRequest, _=Depends(member)):
+        """Caption + hashtags from the project's brain; nothing is saved until the next assembly."""
+        p = load(pid)
+        lines = cast_refs(p, data=False)[1]
+        reply, note = await vision_chat(caption_prompt(p, req.platform, req.lang or p.get('lang', 'vi'), lines, req.note),
+                                        [data_url(pdir(pid) / 'sheet_0.jpg')], p.get('brain', 'muse'))
+        try:
+            parts = parse_sections(reply, ('CAPTION', 'HASHTAGS'))
+        except ValueError as exc:
+            raise HTTPException(502, str(exc))
+        return {'caption': parts['caption'][:2000], 'hashtags': ' '.join(parts['hashtags'].split())[:300], 'note': note}
+
     class CastRequest(BaseModel):
         characters: list[str] = Field(default=[], max_length=3)
         product: str | None = Field(default=None, max_length=100)
@@ -1064,6 +1122,12 @@ def install(g):
         volume: float = Field(default=1.0, ge=0, le=3)
         duck: bool = True  # turn the soundtrack down while the voice speaks
 
+    class PostInfo(BaseModel):
+        platform: str = Field(default='tiktok', pattern='^(tiktok|facebook|shopee|youtube)$')
+        link: str = Field(default='', max_length=500, pattern=r'^(https?://\S+)?$')
+        caption: str = Field(default='', max_length=2000)
+        hashtags: str = Field(default='', max_length=300)
+
     class AssembleRequest(BaseModel):
         keep_audio: bool = False
         audio: str = Field(default='source', pattern='^(source|music|vocals)$')  # with keep_audio: whole track or a stem
@@ -1072,6 +1136,7 @@ def install(g):
         voice: VoiceOptions | None = None  # None = no voice-over even if one was uploaded
         hooks: list[str] = Field(default=[], max_length=10)  # one cover per hook, the hook shown on top at the start
         hook_len: float = Field(default=2.5, ge=0.5, le=10)
+        post: PostInfo | None = None  # caption written next to each exported video as <name>.txt
 
     class ScoreRequest(BaseModel):
         task_id: str | None = Field(default=None, max_length=100)
@@ -2089,10 +2154,13 @@ def install(g):
             p['assembly'] = {'status': 'running', **base, **({'hooks': [], 'total': len(hooks)} if hooks else {})}
             save(p)
 
-        def make(texts, tag=''):
+        def make(texts, tag='', hook=''):
             name = assemble(ff, CFG.media_dir, pdir(pid) / p['source'], p['info'], clips, req.keep_audio,
                             req.size, texts, voice, stem, tag)
-            return {'filename': name, 'url': g['media_url'](name)}
+            caption = compose_caption(finish['post'], hook)
+            if caption:  # sidecar like film subtitles; the library lists only the video
+                (Path(CFG.media_dir) / name).with_suffix('.txt').write_text(caption, encoding='utf-8')
+            return {'filename': name, 'url': g['media_url'](name), 'caption': caption}
 
         def work():
             done = []
@@ -2103,7 +2171,7 @@ def install(g):
                     end = min(req.hook_len, sum(length for _, length in clips))
                     for k, h in enumerate(hooks):
                         hook = {'text': h, 'start': 0, 'end': end, 'position': 'top', 'style': 'title'}
-                        done.append({'text': h, **make(finish['texts'] + [hook], f'_hook{k + 1:02d}')})
+                        done.append({'text': h, **make(finish['texts'] + [hook], f'_hook{k + 1:02d}', h)})
                         with lock:
                             q = load(pid)
                             q['assembly'] = {'status': 'running', **base, 'hooks': done, 'total': len(hooks)}

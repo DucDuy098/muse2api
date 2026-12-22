@@ -984,3 +984,44 @@ def test_suggest_hooks_api(tmp_path):
     prompt, images = calls['chat'][-1]
     assert 'Viết 2 hook' in prompt and 'bán son' in prompt and len(images) == 1
     assert c.post(f'/admin/cover/{pid}/hooks/suggest', json={'count': 11}).status_code == 422
+
+
+def test_compose_caption_per_platform():
+    post = {'platform': 'facebook', 'link': 'https://s.shopee.vn/abc', 'caption': 'Son lì 8 tiếng', 'hashtags': 'son, #review  mua'}
+    assert vc.compose_caption(post, 'Đừng mua son này') == (
+        'Đừng mua son này\n\nSon lì 8 tiếng\n\nhttps://s.shopee.vn/abc\n\n' + vc.DISCLOSURE + '\n\n#son #review #mua')
+    tik = vc.compose_caption({**post, 'platform': 'tiktok'})
+    assert 'https://' not in tik and 'giỏ hàng' in tik and vc.DISCLOSURE in tik
+    assert vc.compose_caption({'platform': 'tiktok', 'caption': 'Chỉ caption'}) == 'Chỉ caption'  # no link, no disclosure
+    assert vc.compose_caption({'platform': 'tiktok'}, 'hook') == '' and vc.compose_caption(None) == ''
+
+
+@needs_ff
+def test_caption_suggest_and_sidecar_per_hook(tmp_path):
+    c, calls = make_client(tmp_path, '===CAPTION===\nSon lì cả ngày\n===HASHTAGS===\n#son   #review')
+    src = tmp_path / 'in.mp4'
+    make_source(src)
+    pid = c.post('/admin/cover', files={'file': ('in.mp4', src.read_bytes(), 'video/mp4')}).json()['id']
+    r = c.post(f'/admin/cover/{pid}/caption/suggest', json={'platform': 'shopee'})
+    assert r.json() == {'caption': 'Son lì cả ngày', 'hashtags': '#son #review', 'note': ''}
+    assert 'Shopee Video' in calls['chat'][-1][0]
+
+    (tmp_path / 'b').mkdir()
+    c2, _ = make_client(tmp_path / 'b')
+    pid = c2.post('/admin/cover', files={'file': ('in.mp4', src.read_bytes(), 'video/mp4')}).json()['id']
+    for i in range(2):
+        c2.post(f'/admin/cover/{pid}/segments/{i}/write', json={})
+    c2.post(f'/admin/cover/{pid}/generate', json={})
+    bad = {'post': {'link': 'javascript:alert(1)'}}
+    assert c2.post(f'/admin/cover/{pid}/assemble', json=bad).status_code == 422
+    post = {'platform': 'facebook', 'link': 'https://s.shopee.vn/x', 'caption': 'Son lì', 'hashtags': 'son'}
+    assert c2.post(f'/admin/cover/{pid}/assemble', json={'hooks': ['Hook A', 'Hook B'], 'post': post}).status_code == 200
+    for _ in range(240):
+        a = c2.get(f'/admin/cover/{pid}').json()['assembly']
+        if a['status'] != 'running':
+            break
+        time.sleep(0.25)
+    assert a['status'] == 'done', a
+    for h in a['hooks']:
+        side = (tmp_path / 'b' / 'media' / h['filename']).with_suffix('.txt').read_text('utf-8')
+        assert side == h['caption'] and side.startswith(h['text']) and 'https://s.shopee.vn/x' in side

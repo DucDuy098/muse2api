@@ -12,7 +12,7 @@ import { Input } from "@/components/ui/input";
 import { ComparePlayer } from "@/components/compare-player";
 import { MotionReport, type MotionTrack } from "@/components/motion-report";
 import { AutofixPanel, ScoreView, type Autofix, type TakeScore } from "@/components/autofix-panel";
-import { FinishPanel, type Finish, type Stems, type VoiceFile } from "@/components/finish-panel";
+import { copyText, FinishPanel, type Finish, type Stems, type VoiceFile } from "@/components/finish-panel";
 import { AutoPanel, VariantsPanel, type AutoState, type VariantRow } from "@/components/auto-panel";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -35,7 +35,7 @@ interface Project {
   frames: { name: string; t: number }[];
   segments: Segment[];
   assembly: { status: string; filename?: string; url?: string; error?: string; keep_audio?: boolean; size?: string;
-    hooks?: { text: string; filename: string; url: string }[]; total?: number } | null;
+    caption?: string; hooks?: { text: string; filename: string; url: string; caption?: string }[]; total?: number } | null;
   finish?: Finish | null; voice?: VoiceFile | null; stems?: Stems | null;
   cast: { characters: string[]; product: string | null };
   cast_lines: { kind: "character" | "product"; id: string; name: string; images: number[]; dropped: number }[];
@@ -561,6 +561,9 @@ export default function CoverPage() {
                 {p.assembly?.status === "done" && p.assembly.url && !p.assembly.hooks && (
                   <a href={api.base + p.assembly.url} download={p.assembly.filename} className={buttonVariants({ variant: "outline", size: "sm" })}>Tải xuống bản ghép</a>
                 )}
+                {p.assembly?.status === "done" && p.assembly.caption && !p.assembly.hooks && (
+                  <Button size="sm" variant="outline" onClick={() => copyText(p.assembly!.caption!)}>Copy caption</Button>
+                )}
               </div>
               {!!p.assembly?.hooks?.length && (
                 <ol className="space-y-1">
@@ -568,6 +571,7 @@ export default function CoverPage() {
                     <li key={h.filename} className="flex flex-wrap items-center gap-2">
                       <span className="text-muted-foreground">Hook {k + 1}:</span><span className="font-medium">{h.text}</span>
                       <a href={api.base + h.url} download={h.filename} className={buttonVariants({ variant: "outline", size: "sm" })}>Tải về</a>
+                      {h.caption && <Button size="sm" variant="outline" onClick={() => copyText(h.caption!)}>Copy caption</Button>}
                     </li>
                   ))}
                 </ol>

@@ -11,7 +11,13 @@ export interface TextItem { text: string; start: number; end: number; position: 
 export interface Finish {
   keep_audio: boolean; audio?: AudioPick; size: "720" | "1080"; texts: TextItem[];
   voice: { offset: number; volume: number; duck: boolean } | null;
-  hooks?: string[]; hook_len?: number;
+  hooks?: string[]; hook_len?: number; post?: Post | null;
+}
+export interface Post { platform: "tiktok" | "facebook" | "shopee" | "youtube"; link: string; caption: string; hashtags: string }
+const PLATFORM_LABELS = { tiktok: "TikTok", facebook: "Facebook Reels", shopee: "Shopee Video", youtube: "YouTube Shorts" } as const;
+const linkOk = (s: string) => !s.trim() || /^https?:\/\/\S+$/.test(s.trim());
+export function copyText(text: string) {
+  navigator.clipboard.writeText(text).then(() => toast.success("Đã copy caption"), () => toast.error("Trình duyệt chặn copy"));
 }
 export interface VoiceFile { file: string; name: string; duration: number }
 export interface Stems { status: string; music?: string; vocals?: string; error?: string; level_db?: { mix: number; music: number; vocals: number } }
@@ -53,6 +59,22 @@ export function FinishPanel({ pid, duration, hasAudio, portrait, finish, voice, 
       setSuggesting(false);
     }
   };
+  const [post, setPost] = useState<Post>({ platform: "tiktok", link: "", caption: "", hashtags: "", ...finish?.post });
+  const editPost = (patch: Partial<Post>) => setPost((x) => ({ ...x, ...patch }));
+  const [writing, setWriting] = useState(false);
+  const writeCaption = async () => {
+    setWriting(true);
+    try {
+      const r = await api.post<{ caption: string; hashtags: string; note: string }>(`/admin/cover/${pid}/caption/suggest`,
+        { platform: post.platform, note: hookNote });
+      editPost({ caption: r.caption, hashtags: r.hashtags });
+      toast.success("Đã viết caption" + (r.note ? `. ${r.note}` : ""));
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : "Lỗi không rõ");
+    } finally {
+      setWriting(false);
+    }
+  };
   const fileRef = useRef<HTMLInputElement>(null);
   const big = portrait ? "1080×1920" : "1920×1080";
   const small = portrait ? "720×1280" : "1280×720";
@@ -72,10 +94,10 @@ export function FinishPanel({ pid, duration, hasAudio, portrait, finish, voice, 
     }, "Đã tải file lồng tiếng");
   };
 
-  const blocked = disabled || (keepAudio && audio !== "source" && !stemsReady) || texts.some((x) => x.text.trim() && x.end <= x.start);
+  const blocked = disabled || (keepAudio && audio !== "source" && !stemsReady) || texts.some((x) => x.text.trim() && x.end <= x.start) || !linkOk(post.link);
   const assemble = (hookTexts: string[]) => run("asm", () => api.post(`/admin/cover/${pid}/assemble`, {
     keep_audio: keepAudio, audio: keepAudio ? audio : "source", size, texts: texts.filter((x) => x.text.trim()), voice: voice && useVoice ? vo : null,
-    hooks: hookTexts, hook_len: hookLen,
+    hooks: hookTexts, hook_len: hookLen, post: { ...post, link: post.link.trim() },
   }));
 
   return (
@@ -200,6 +222,26 @@ export function FinishPanel({ pid, duration, hasAudio, portrait, finish, voice, 
         </label>
         {hookList.length > 10 && <div className="text-xs text-destructive">Tối đa 10 hook (đang có {hookList.length})</div>}
         {hookList.some((h) => h.length > 150) && <div className="text-xs text-destructive">Mỗi hook tối đa 150 ký tự</div>}
+      </div>
+
+      <div className="space-y-2">
+        <div className="font-medium">Caption đăng bài</div>
+        <div className="flex flex-wrap items-center gap-2">
+          <select className={sel} value={post.platform} onChange={(e) => editPost({ platform: e.target.value as Post["platform"] })}>
+            {Object.entries(PLATFORM_LABELS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+          </select>
+          <Input className="h-8 w-80" maxLength={500} value={post.link} onChange={(e) => editPost({ link: e.target.value })}
+            placeholder="Link affiliate (https://…)" />
+          <Button size="sm" variant="outline" disabled={writing} onClick={writeCaption}>{writing ? "Đang viết…" : "AI viết caption"}</Button>
+        </div>
+        {!linkOk(post.link) && <div className="text-xs text-destructive">Link phải bắt đầu bằng http:// hoặc https:// và không có dấu cách</div>}
+        {post.platform === "tiktok" && post.link.trim() && (
+          <div className="text-xs text-muted-foreground">TikTok không cho bấm link trong caption: caption sẽ ghi “Sản phẩm ở giỏ hàng trong video”, nhớ gắn sản phẩm khi đăng.</div>
+        )}
+        <Textarea rows={3} maxLength={2000} value={post.caption} onChange={(e) => editPost({ caption: e.target.value })}
+          placeholder="Caption (tuỳ chọn). Mỗi video xuất ra kèm file .txt: hook, caption, chỗ mua, dòng công khai tiếp thị liên kết, hashtag." />
+        <Input className="h-8" maxLength={300} value={post.hashtags} onChange={(e) => editPost({ hashtags: e.target.value })}
+          placeholder="Hashtag, cách nhau bằng dấu cách: #review #son" />
       </div>
 
       <div className="flex flex-wrap gap-2">
