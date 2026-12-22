@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { api, ApiError } from "@/lib/api";
+import { api, ApiError, hasRole } from "@/lib/api";
+import { useAuth } from "@/lib/auth";
 import type { MediaItem } from "@/lib/types";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
@@ -38,8 +39,11 @@ export default function LibraryPage() {
   const [items, setItems] = useState<MediaItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [preview, setPreview] = useState<MediaItem | null>(null);
+  const { me } = useAuth();
+  const canDelete = hasRole(me, "member");
   // Selection order is the film's scene order.
-  const [selecting, setSelecting] = useState(false);
+  const [selecting, setSelecting] = useState<"film" | "delete" | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const [selected, setSelected] = useState<MediaItem[]>([]);
   const [filmOpen, setFilmOpen] = useState(false);
   const [shown, setShown] = useState(PAGE);
@@ -56,8 +60,24 @@ export default function LibraryPage() {
     setSelected((s) => (s.some((x) => x.name === item.name) ? s.filter((x) => x.name !== item.name) : [...s, item]));
   }
   function stopSelecting() {
-    setSelecting(false);
+    setSelecting(null);
     setSelected([]);
+  }
+  async function remove(targets: MediaItem[]) {
+    const size = fmtBytes(targets.reduce((n, x) => n + x.bytes, 0));
+    if (!confirm(`Xoá vĩnh viễn ${targets.length} file (${size})? Không khôi phục được. Dự án Cover hoặc cảnh nối tiếp đang dùng file này cũng sẽ mất nó.`)) return;
+    setDeleting(true);
+    let failed = 0;
+    for (const x of targets) {
+      try { await api.delete(`/admin/media/${encodeURIComponent(x.name)}`); }
+      catch (err) { if (!(err instanceof ApiError && err.status === 404)) failed++; } // 404: already gone
+    }
+    setDeleting(false);
+    if (failed) toast.error(`${failed}/${targets.length} file xoá thất bại`);
+    else toast.success(`Đã xoá ${targets.length} file (${size})`);
+    setPreview(null);
+    stopSelecting();
+    await load();
   }
 
   return (
@@ -66,12 +86,23 @@ export default function LibraryPage() {
         <h1 className="text-xl font-semibold mr-auto">Thư viện</h1>
         {selecting ? (
           <>
-            <span className="text-sm text-muted-foreground">Chọn video theo thứ tự cảnh</span>
-            <Button variant="outline" onClick={stopSelecting}>Hủy</Button>
-            <Button disabled={selected.length === 0} onClick={() => setFilmOpen(true)}>Ghép {selected.length} cảnh</Button>
+            <span className="text-sm text-muted-foreground">
+              {selecting === "film" ? "Chọn video theo thứ tự cảnh" : `Chọn file cần xoá · ${fmtBytes(selected.reduce((n, x) => n + x.bytes, 0))}`}
+            </span>
+            <Button variant="outline" disabled={deleting} onClick={stopSelecting}>Hủy</Button>
+            {selecting === "film" ? (
+              <Button disabled={selected.length === 0} onClick={() => setFilmOpen(true)}>Ghép {selected.length} cảnh</Button>
+            ) : (
+              <Button variant="destructive" disabled={selected.length === 0 || deleting} onClick={() => remove(selected)}>
+                {deleting ? "Đang xoá..." : `Xoá ${selected.length} file`}
+              </Button>
+            )}
           </>
         ) : (
-          <Button variant="outline" onClick={() => setSelecting(true)} disabled={!items.some((x) => x.kind === "video")}>Ghép phim</Button>
+          <>
+            {canDelete && <Button variant="outline" onClick={() => setSelecting("delete")} disabled={items.length === 0}>Chọn để xoá</Button>}
+            <Button variant="outline" onClick={() => setSelecting("film")} disabled={!items.some((x) => x.kind === "video")}>Ghép phim</Button>
+          </>
         )}
       </div>
       {loading ? (
@@ -82,7 +113,7 @@ export default function LibraryPage() {
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 2xl:grid-cols-5 gap-4">
           {items.slice(0, shown).map((item) => {
             const order = selected.findIndex((x) => x.name === item.name) + 1;
-            const pickable = selecting && item.kind === "video";
+            const pickable = !!selecting && !deleting && (selecting === "delete" || item.kind === "video");
             return (
               <div
                 key={item.name}
@@ -130,7 +161,10 @@ export default function LibraryPage() {
             <video src={api.base + preview.url} className="w-full max-h-[75vh]" controls autoPlay />
           ) : null}
           {preview && (
-            <a href={api.base + preview.url} download={preview.name} className={buttonVariants({ variant: "outline", size: "sm" }) + " self-start"}>Tải xuống</a>
+            <div className="flex gap-2">
+              <a href={api.base + preview.url} download={preview.name} className={buttonVariants({ variant: "outline", size: "sm" })}>Tải xuống</a>
+              {canDelete && <Button size="sm" variant="destructive" disabled={deleting} onClick={() => remove([preview])}>{deleting ? "Đang xoá..." : "Xoá"}</Button>}
+            </div>
           )}
         </DialogContent>
       </Dialog>
