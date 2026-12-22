@@ -219,6 +219,19 @@ def test_stems_feed_assembly_and_ocr_text_reaches_prompt(tmp_path, monkeypatch):
     assert 'không thấy chữ' in vc.cover_prompt(p, 0, 'vi')
 
 
+@needs_ff
+def test_look_sends_one_timestamped_sheet(tmp_path):
+    c, calls = make_client(tmp_path, reply='5.133')
+    src = tmp_path / 'in.mp4'
+    make_source(src)
+    pid = c.post('/admin/cover', files={'file': ('in.mp4', src.read_bytes(), 'video/mp4')}).json()['id']
+    assert c.post(f'/admin/cover/{pid}/look', json={'question': 'q', 'start': 0, 'end': 3, 'fps': 30}).status_code == 400  # 90 tiles
+    r = c.post(f'/admin/cover/{pid}/look', json={'question': 'Ô nào?', 'start': 4.8, 'end': 5.34, 'fps': 24}).json()
+    assert r['reply'] == '5.133' and r['tiles'] == 13
+    prompt, images = calls['chat'][-1]
+    assert prompt == 'Ô nào?' and len(images) == 1 and (tmp_path / 'cover' / pid / r['sheet']).stat().st_size > 10000
+
+
 def test_separation_stft_round_trip():
     import source_tools as st
     rng = np.random.default_rng(0)

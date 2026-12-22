@@ -195,6 +195,18 @@ def segment_sheet(ff, src, out, start, length, fps=SHEET_FPS, width=240, max_col
              f'fps={fps},scale={width}:-2,tile={cols}x{rows}', '-frames:v', '1', '-q:v', '4', '-y', str(out)])
 
 
+LOOK_MAX_TILES = 48  # one look sheet; at 30 khung/giây that is 1.6s
+
+
+def look_sheet(ff, src, out, start, length, fps, width=240, cols=8):
+    """Dense sheet with each tile's time in the source (seconds) printed top-left, for asking about exact frames."""
+    n = max(1, math.ceil(length * fps))
+    cols = min(cols, n)
+    stamp = f"drawtext=text='%{{pts\:flt\:{start:.3f}}}':x=6:y=6:fontsize=20:fontcolor=yellow:box=1:boxcolor=black@0.6"
+    run(ff, ['-ss', f'{start:.3f}', '-t', f'{length:.3f}', '-i', str(src), '-vf',
+             f'fps={fps},scale={width}:-2,{stamp},tile={cols}x{math.ceil(n / cols)}', '-frames:v', '1', '-q:v', '3', '-y', str(out)])
+
+
 def find_bursts(scores, seg, n=MAX_BURSTS):
     """Fast moments inside a segment (frame-difference spikes, hard cuts included: a hidden cut inside a fast
     move is exactly what 2 frames/s misses) as ±BURST_PAD windows, strongest first, then in time order."""
@@ -1059,6 +1071,14 @@ def install(g):
     class FrameRequest(BaseModel):
         t: float
 
+    class LookRequest(BaseModel):
+        question: str = Field(min_length=1, max_length=8000)
+        start: float = Field(ge=0)
+        end: float = Field(gt=0)
+        fps: float = Field(default=12, gt=0, le=60)
+        width: int = Field(default=240, ge=120, le=480)
+        brain: str = Field(default='muse', pattern='^(muse|chatgpt)$')
+
     class WriteRequest(BaseModel):
         lang: str = Field(default='vi', pattern='^(vi|en)$')
 
@@ -1823,6 +1843,19 @@ def install(g):
             seg.update(frame_t=round(req.t, 3), use_clean=False, text=read_text(pdir(pid), i))
             save(p)
         return view(p)
+
+    @app.post('/admin/cover/{pid}/look')
+    async def look(pid: str, req: LookRequest, _=Depends(member)):
+        """Ask Muse a question about one dense, time-stamped sheet of the source (a chat, no generation).
+        Measures how many frames per second Muse still reads correctly."""
+        p = load(pid)
+        end = min(req.end, p['info']['duration'])
+        if end <= req.start or (end - req.start) * req.fps > LOOK_MAX_TILES:
+            raise HTTPException(400, f'Tối đa {LOOK_MAX_TILES} khung một lần (độ dài × khung/giây)')
+        out = pdir(pid) / f'look_{round(req.fps)}.jpg'
+        await asyncio.to_thread(look_sheet, need_ff(), pdir(pid) / p['source'], out, req.start, end - req.start, req.fps, req.width)
+        reply, note = await vision_chat(req.question, [data_url(out)], req.brain)
+        return {'reply': reply, 'note': note, 'sheet': out.name, 'tiles': math.ceil((end - req.start) * req.fps)}
 
     @app.post('/admin/cover/{pid}/segments/{i}/write')
     async def write_prompt(pid: str, i: int, req: WriteRequest, _=Depends(member)):
