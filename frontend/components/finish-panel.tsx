@@ -4,11 +4,13 @@ import { useRef, useState } from "react";
 import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 
 export interface TextItem { text: string; start: number; end: number; position: "top" | "center" | "bottom"; style: "caption" | "title" | "cta" }
 export interface Finish {
   keep_audio: boolean; audio?: AudioPick; size: "720" | "1080"; texts: TextItem[];
   voice: { offset: number; volume: number; duck: boolean } | null;
+  hooks?: string[]; hook_len?: number;
 }
 export interface VoiceFile { file: string; name: string; duration: number }
 export interface Stems { status: string; music?: string; vocals?: string; error?: string; level_db?: { mix: number; music: number; vocals: number } }
@@ -31,6 +33,9 @@ export function FinishPanel({ pid, duration, hasAudio, portrait, finish, voice, 
   const [texts, setTexts] = useState<TextItem[]>(finish?.texts ?? []);
   const [useVoice, setUseVoice] = useState(finish ? !!finish.voice : true);
   const [vo, setVo] = useState(finish?.voice ?? { offset: 0, volume: 1, duck: true });
+  const [hooks, setHooks] = useState((finish?.hooks ?? []).join("\n"));
+  const [hookLen, setHookLen] = useState(finish?.hook_len ?? 2.5);
+  const hookList = hooks.split("\n").map((h) => h.trim()).filter(Boolean);
   const fileRef = useRef<HTMLInputElement>(null);
   const big = portrait ? "1080×1920" : "1920×1080";
   const small = portrait ? "720×1280" : "1280×720";
@@ -49,6 +54,12 @@ export function FinishPanel({ pid, duration, hasAudio, portrait, finish, voice, 
       return body;
     }, "Đã tải file lồng tiếng");
   };
+
+  const blocked = disabled || (keepAudio && audio !== "source" && !stemsReady) || texts.some((x) => x.text.trim() && x.end <= x.start);
+  const assemble = (hookTexts: string[]) => run("asm", () => api.post(`/admin/cover/${pid}/assemble`, {
+    keep_audio: keepAudio, audio: keepAudio ? audio : "source", size, texts: texts.filter((x) => x.text.trim()), voice: voice && useVoice ? vo : null,
+    hooks: hookTexts, hook_len: hookLen,
+  }));
 
   return (
     <div className="space-y-4">
@@ -154,12 +165,26 @@ export function FinishPanel({ pid, duration, hasAudio, portrait, finish, voice, 
         )}
       </div>
 
-      <Button disabled={disabled || (keepAudio && audio !== "source" && !stemsReady) || texts.some((x) => x.text.trim() && x.end <= x.start)}
-        onClick={() => run("asm", () => api.post(`/admin/cover/${pid}/assemble`, {
-          keep_audio: keepAudio, audio: keepAudio ? audio : "source", size, texts: texts.filter((x) => x.text.trim()), voice: voice && useVoice ? vo : null,
-        }))}>
-        Ghép bản cover
-      </Button>
+      <div className="space-y-2">
+        <div className="font-medium">Biến thể hook</div>
+        <Textarea rows={4} value={hooks} onChange={(e) => setHooks(e.target.value)}
+          placeholder={"Mỗi dòng một hook, tối đa 10. Ví dụ:\nĐừng mua cái này nếu chưa xem\nMẹo 3 giây ai cũng nên biết"} />
+        <label className="flex items-center gap-2 text-xs text-muted-foreground">Hiện ở trên trong
+          <Input type="number" min={0.5} max={10} step={0.5} className="h-8 w-20" value={hookLen}
+            onChange={(e) => setHookLen(Number(e.target.value) || 2.5)} />
+          giây đầu. Mỗi hook ghép ra một video riêng với các tuỳ chọn trên, không tốn lượt Muse.
+        </label>
+        {hookList.length > 10 && <div className="text-xs text-destructive">Tối đa 10 hook (đang có {hookList.length})</div>}
+        {hookList.some((h) => h.length > 150) && <div className="text-xs text-destructive">Mỗi hook tối đa 150 ký tự</div>}
+      </div>
+
+      <div className="flex flex-wrap gap-2">
+        <Button disabled={blocked} onClick={() => assemble([])}>Ghép bản cover</Button>
+        <Button variant="outline" disabled={blocked || !hookList.length || hookList.length > 10 || hookList.some((h) => h.length > 150)}
+          onClick={() => assemble(hookList)}>
+          Xuất {hookList.length || ""} biến thể hook
+        </Button>
+      </div>
     </div>
   );
 }

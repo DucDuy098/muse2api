@@ -738,12 +738,12 @@ def overlay_ass(texts, w, h):
     return '\n'.join(lines) + '\n'
 
 
-def assemble(ff, media_dir, src, info, clips, keep_audio, size='720', texts=None, voice=None, audio_file=None):
+def assemble(ff, media_dir, src, info, clips, keep_audio, size='720', texts=None, voice=None, audio_file=None, tag=''):
     """clips: [(media filename, segment length)]. Trims each generated clip to its source segment length
     so the cover keeps the original timing (and beat sync when the source audio is kept).
     texts: overlay items (see overlay_ass); voice: {'path', 'offset' s, 'volume', 'duck'} mixed over the soundtrack,
     which is turned down while the voice speaks when duck is set. audio_file: a separated stem used instead of the
-    source soundtrack when keep_audio is set."""
+    source soundtrack when keep_audio is set. tag: suffix that keeps names apart when several are made in one second."""
     import tempfile
     from film_merge import probe
     w, h = output_size(info, size)
@@ -794,7 +794,7 @@ def assemble(ff, media_dir, src, info, clips, keep_audio, size='720', texts=None
         # ponytail: relative .ass path via cwd, avoids escaping Windows "C:\" inside the filter graph
         filters.append('[vc]subtitles=overlay.ass[vt]')
         video = '[vt]'
-    name = time.strftime('cover_%Y%m%d_%H%M%S') + '.mp4'
+    name = time.strftime('cover_%Y%m%d_%H%M%S') + tag + '.mp4'
     args += ['-filter_complex', ';'.join(filters), '-map', video, '-map', audio, '-shortest',
              '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-c:a', 'aac', '-b:a', '160k',
              '-movflags', '+faststart', str(Path(media_dir).resolve() / name)]
@@ -1016,6 +1016,8 @@ def install(g):
         size: str = Field(default='720', pattern='^(720|1080)$')
         texts: list[TextItem] = Field(default=[], max_length=30)
         voice: VoiceOptions | None = None  # None = no voice-over even if one was uploaded
+        hooks: list[str] = Field(default=[], max_length=10)  # one cover per hook, the hook shown on top at the start
+        hook_len: float = Field(default=2.5, ge=0.5, le=10)
 
     class ScoreRequest(BaseModel):
         task_id: str | None = Field(default=None, max_length=100)
@@ -1543,7 +1545,7 @@ def install(g):
                     raise InterruptedError
                 upd(step='Đang ghép bản cover')
                 finish = load(pid).get('finish') or {}
-                assemble_cover(pid, AssembleRequest(**{k: v for k, v in finish.items() if k != 'voice'},
+                assemble_cover(pid, AssembleRequest(**{k: v for k, v in finish.items() if k not in ('voice', 'hooks')},
                                                     voice=finish.get('voice') if load(pid).get('voice') else None), None)
                 end = time.time() + 1800
                 while (load(pid).get('assembly') or {}).get('status') == 'running' and time.time() < end:
@@ -2024,21 +2026,41 @@ def install(g):
                 if not p.get('voice'):
                     raise HTTPException(400, 'Chưa tải file lồng tiếng lên')
                 voice = {'path': pdir(pid) / p['voice']['file'], **req.voice.model_dump()}
+            hooks = [h.strip() for h in req.hooks if h.strip()]
+            if any(len(h) > 150 for h in hooks):
+                raise HTTPException(400, 'Mỗi hook tối đa 150 ký tự')
             finish = req.model_dump()
             p['finish'] = finish  # remembered for the next assembly
-            p['assembly'] = {'status': 'running', 'keep_audio': req.keep_audio, 'size': req.size}
+            base = {'keep_audio': req.keep_audio, 'size': req.size}
+            p['assembly'] = {'status': 'running', **base, **({'hooks': [], 'total': len(hooks)} if hooks else {})}
             save(p)
 
+        def make(texts, tag=''):
+            name = assemble(ff, CFG.media_dir, pdir(pid) / p['source'], p['info'], clips, req.keep_audio,
+                            req.size, texts, voice, stem, tag)
+            return {'filename': name, 'url': g['media_url'](name)}
+
         def work():
+            done = []
             try:
-                name = assemble(ff, CFG.media_dir, pdir(pid) / p['source'], p['info'], clips, req.keep_audio,
-                                req.size, finish['texts'], voice, stem)
-                result = {'status': 'done', 'filename': name, 'url': g['media_url'](name)}
-            except Exception as exc:
-                result = {'status': 'error', 'error': str(exc) or type(exc).__name__}
+                if not hooks:
+                    result = {'status': 'done', **make(finish['texts'])}
+                else:
+                    end = min(req.hook_len, sum(length for _, length in clips))
+                    for k, h in enumerate(hooks):
+                        hook = {'text': h, 'start': 0, 'end': end, 'position': 'top', 'style': 'title'}
+                        done.append({'text': h, **make(finish['texts'] + [hook], f'_hook{k + 1:02d}')})
+                        with lock:
+                            q = load(pid)
+                            q['assembly'] = {'status': 'running', **base, 'hooks': done, 'total': len(hooks)}
+                            save(q)
+                    result = {'status': 'done', **done[0], 'hooks': done, 'total': len(hooks)}
+            except Exception as exc:  # finished hooks stay downloadable
+                result = {'status': 'error', 'error': str(exc) or type(exc).__name__,
+                          **({'hooks': done, 'total': len(hooks)} if hooks else {})}
             with lock:
                 q = load(pid)
-                q['assembly'] = {**result, 'keep_audio': req.keep_audio, 'size': req.size}
+                q['assembly'] = {**result, **base}
                 save(q)
         threading.Thread(target=work, daemon=True).start()
         return view(load(pid))

@@ -34,7 +34,8 @@ interface Project {
   audio: { silent: boolean; bpm: number | null; beat: number | null; peaks: { t: number; db: number }[] } | null;
   frames: { name: string; t: number }[];
   segments: Segment[];
-  assembly: { status: string; filename?: string; url?: string; error?: string; keep_audio?: boolean; size?: string } | null;
+  assembly: { status: string; filename?: string; url?: string; error?: string; keep_audio?: boolean; size?: string;
+    hooks?: { text: string; filename: string; url: string }[]; total?: number } | null;
   finish?: Finish | null; voice?: VoiceFile | null; stems?: Stems | null;
   cast: { characters: string[]; product: string | null };
   cast_lines: { kind: "character" | "product"; id: string; name: string; images: number[]; dropped: number }[];
@@ -554,13 +555,23 @@ export default function CoverPage() {
                 finish={p.finish} voice={p.voice} stems={p.stems} disabled={!allDone || !!busy || p.assembly?.status === "running"} fileUrl={file}
                 run={(k, fn, ok) => act(k, fn as () => Promise<Project>, ok)} />
               <div className="flex flex-wrap items-center gap-3">
-                {p.assembly?.status === "running" && <span className="text-muted-foreground">Đang ghép…</span>}
+                {p.assembly?.status === "running" && <span className="text-muted-foreground">Đang ghép…{p.assembly.total ? ` ${p.assembly.hooks?.length ?? 0}/${p.assembly.total} hook` : ""}</span>}
                 {!allDone && <span className="text-muted-foreground">Cần mọi đoạn có ít nhất một video tạo xong</span>}
                 {p.assembly?.status === "error" && <span className="text-destructive">{p.assembly.error}</span>}
-                {p.assembly?.status === "done" && p.assembly.url && (
+                {p.assembly?.status === "done" && p.assembly.url && !p.assembly.hooks && (
                   <a href={api.base + p.assembly.url} download={p.assembly.filename} className={buttonVariants({ variant: "outline", size: "sm" })}>Tải xuống bản ghép</a>
                 )}
               </div>
+              {!!p.assembly?.hooks?.length && (
+                <ol className="space-y-1">
+                  {p.assembly.hooks.map((h, k) => (
+                    <li key={h.filename} className="flex flex-wrap items-center gap-2">
+                      <span className="text-muted-foreground">Hook {k + 1}:</span><span className="font-medium">{h.text}</span>
+                      <a href={api.base + h.url} download={h.filename} className={buttonVariants({ variant: "outline", size: "sm" })}>Tải về</a>
+                    </li>
+                  ))}
+                </ol>
+              )}
               {p.assembly?.status === "done" && p.assembly.url && (
                 <ComparePlayer key={p.assembly.filename} source={preview} take={api.base + p.assembly.url} start={0} length={p.info.duration} />
               )}

@@ -934,3 +934,31 @@ def test_cast_keeps_the_before_state_of_the_source():
     assert 'không mặc quần áo trong ảnh mẫu nhân vật' in block
     assert 'chưa có sản phẩm' in vc.replace_note(lines, 'Một người đứng trong phòng')
     assert 'do not add it' in vc.replace_note(lines, 'A man stands in a hotel room')
+
+
+@needs_ff
+def test_assemble_hook_variants(tmp_path):
+    c, _ = make_client(tmp_path)
+    src = tmp_path / 'in.mp4'
+    make_source(src)
+    pid = c.post('/admin/cover', files={'file': ('in.mp4', src.read_bytes(), 'video/mp4')}).json()['id']
+    for i in range(2):
+        c.post(f'/admin/cover/{pid}/segments/{i}/write', json={})
+    c.post(f'/admin/cover/{pid}/generate', json={})
+    assert c.post(f'/admin/cover/{pid}/assemble', json={'hooks': ['x' * 151]}).status_code == 400
+
+    body = {'hooks': ['Đừng mua cái này', '  ', 'Mẹo 3 giây'], 'hook_len': 2,
+            'texts': [{'text': 'Mua ngay', 'start': 9, 'end': 12, 'style': 'cta'}]}
+    assert c.post(f'/admin/cover/{pid}/assemble', json=body).status_code == 200
+    for _ in range(240):
+        a = c.get(f'/admin/cover/{pid}').json()['assembly']
+        if a['status'] != 'running':
+            break
+        time.sleep(0.25)
+    assert a['status'] == 'done', a
+    assert a['total'] == 2 and [h['text'] for h in a['hooks']] == ['Đừng mua cái này', 'Mẹo 3 giây']
+    names = [h['filename'] for h in a['hooks']]
+    assert len(set(names)) == 2 and names[1].endswith('_hook02.mp4') and a['filename'] == names[0]
+    for n in names:
+        info = vc.probe_info(FF, tmp_path / 'media' / n)
+        assert abs(info['duration'] - 12) < 0.3
